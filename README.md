@@ -110,6 +110,9 @@ grow-up trial -n 50
   here: too tight, and hair and chins are cut off; too loose, and the face is a dot.
   `[align] eye_distance` is the knob.
 
+Not every photo is on one of the two. If you miss one, `grow-up find` says
+[where it went](#a-photo-is-on-neither-page).
+
 **4. Change one thing and see it.** Most tweaks do not re-run the machine learning,
 because every metric is stored per asset:
 
@@ -159,6 +162,7 @@ the last successful run.
 ```bash
 grow-up run          # everything: index → faces → fetch → analyze → select → align → review → encode
 grow-up status       # manifest counts, filter outcome, stored watermark, recent runs
+grow-up find <photo> # where one photo went, and what would bring it back
 ```
 
 Every stage is also runnable on its own and skips work the manifest already records,
@@ -535,7 +539,7 @@ below the accepted frames; click one to keep it again. That seeding matters: the
 replaces the whole file, so without it a second visit would quietly discard everything
 you decided on the first.
 
-`grow-up align` rewrites the page as it finishes, so after
+`grow-up align` rewrites the page as it finishes, and `rejects.html` with it, so after
 `grow-up select && grow-up align && grow-up encode` a reload shows the new picks. A tab
 you leave open is merely out of date: every frame is named after its photo, so no
 picture on an old page can turn into a different one, and a frame that has since left
@@ -543,6 +547,38 @@ the selection shows as a broken image rather than as somebody else's week.
 
 `rejects.json` is the one thing in `out/` that cannot be regenerated — it exists only
 because you looked at every frame. Worth keeping if you ever clear that directory.
+
+### A photo is on neither page
+
+The two pages do not add up to the whole library, so a photo you know is good can be on
+neither. Ask for it by name:
+
+```bash
+grow-up find IMG_4711.HEIC
+grow-up find https://immich.example/photos/0b6f…   # its address in Immich
+grow-up find 2024-05-17                            # everything from that day
+```
+
+```
+IMG_4711.HEIC  2024-05-17  0b6f2c1e-…
+  Passed every filter, but is on neither page: it ranks 11 of 12 in 2024-W20, and the contact sheet gets the best 5.
+  Its score is 0.884; the best there, IMG_4702.HEIC, has 0.907.
+  To see it, set `alternates = 10` under [select] in config.toml and run `grow-up select && grow-up align`.
+  Then choose it in compare, like any runner-up. Every bucket gets that many prepared, so `align` takes longer.
+  file: data/originals/0b6f2c1e-….heic
+```
+
+It reads only the manifest, so it needs no network and changes nothing. What it finds is
+one of these:
+
+- **It passed, but too many others scored higher.** The contact sheet holds the pick and
+  its `alternates` runner-ups. The sixth-best photo of a week is not on it by default.
+- **It was rejected, but its category is a long one.** `rejects.html` shows the first 48
+  photos of each reason, oldest first. `find` names every check the photo fails.
+- **It never got as far as being judged**: not tagged with this person in Immich, no face
+  box, a failed download.
+- **It is there, but hard to spot**: behind a card's `+8 more` button, on a card dated by
+  another photo, or an empty tile because the browser cannot draw HEIC originals.
 
 ## How it works
 
@@ -597,17 +633,18 @@ takes its input from the manifest, and skips whatever is already recorded there.
 | # | Command | What it does |
 |---|---|---|
 | 1 | `grow-up index` | Enumerates the subject's assets via `POST /search/metadata`, honouring the sync watermark. Records ids, capture dates and dimensions. Downloads nothing. |
-| 2 | `grow-up faces` | For each new asset, `GET /faces?id=…` and stores *their* bounding box. This is what makes group photos usable. |
+| 2 | `grow-up faces` | For each new asset, `GET /faces?id=…` and stores *their* bounding box. This is what makes group photos usable. A lookup that failed is tried again on the next run. |
 | 3 | `grow-up fetch` | Downloads the originals into `paths.cache`, concurrently, retrying transient failures. Streams to disk and renames on completion, so an interrupted run leaves no truncated file. |
 | 4 | `grow-up analyze` | Crops around the face box, runs FaceLandmarker, and stores the metrics: pose, gaze, blink, sharpness, exposure, iris positions, face extents. Of the faces it finds in the crop, it keeps only the one whose eyes are inside Immich's box for the tagged person, so a person standing behind them is never analyzed in their place. The expensive stage, and the only one that runs a model. |
 | 5 | `grow-up select` | Applies the `[filter]` thresholds to those stored metrics, scores the survivors with the `[score]` weights, and keeps the best per `[select] cadence` bucket. Reads only stored numbers — no image is opened, so it is sub-second and re-runnable as often as you like. |
-| 6 | `grow-up align` | Solves a similarity transform per frame that puts both eyes on the canonical positions, warps the image to `[output]` size, and writes the frames, each named after its photo. Optionally damps brightness flicker across neighbours. Rewrites `contact-sheet.html` to match. |
+| 6 | `grow-up align` | Solves a similarity transform per frame that puts both eyes on the canonical positions, warps the image to `[output]` size, and writes the frames, each named after its photo. Optionally damps brightness flicker across neighbours. Rewrites both review pages to match. |
 | 7 | `grow-up review` | Writes `contact-sheet.html` (the accepted frames, in order) and `rejects.html` (the interactive threshold tuner). |
 | 8 | `grow-up encode` | Feeds the frames to ffmpeg and writes the video into `paths.out`. |
 
 `analyze` runs `select` immediately after itself, so the filter outcome is reported
 where you would expect it rather than at the end of the run. `align` likewise
-rewrites the contact sheet, whose pictures are the frames it has just written.
+rewrites both review pages: the contact sheet's pictures are the frames it has just
+written, and `rejects.html` has to account for the photos that are no longer among them.
 
 Outside that sequence:
 
@@ -616,6 +653,7 @@ Outside that sequence:
 | `fetch-model` | Downloads the FaceLandmarker bundle, and beside it the selfie segmenter `neutral_background` uses. Run once, at setup, and again after an upgrade: it fetches only what is missing. |
 | `trial` | Runs stages 2–8 over a sample and projects the full run. `--compare` measures the effort levels instead. |
 | `status` | Manifest counts, filter outcome, stored watermark, recent runs. |
+| `find` | Says where one photo went: how far it got, why no further, and which page it is on. |
 | `doctor` | Probes each Immich endpoint once and reports exactly what came back. |
 
 ## Troubleshooting

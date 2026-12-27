@@ -31,7 +31,7 @@ from .config import Credentials
 JSON = "application/json"
 ANY = "*/*"
 
-_UUID = re.compile(
+UUID = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 )
 
@@ -88,7 +88,7 @@ def parse_retry_after(value: str | None) -> float | None:
 
 def normalize_path(path: str) -> str:
     """Collapse ids out of a request path so it matches an endpoint template."""
-    return _UUID.sub("{id}", path)
+    return UUID.sub("{id}", path)
 
 
 class ImmichHTTPError(RuntimeError):

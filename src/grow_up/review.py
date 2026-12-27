@@ -1374,7 +1374,7 @@ def _collect(conn: sqlite3.Connection, out_dir: Path) -> list[dict]:
         "  FROM metrics m"
         "  JOIN assets a ON a.id = m.asset_id"
         "  LEFT JOIN downloads d ON d.asset_id = m.asset_id"
-        " ORDER BY a.local_datetime ASC"
+        " ORDER BY a.local_datetime ASC, a.id ASC"
     ).fetchall()
 
     assets = []

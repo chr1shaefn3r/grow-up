@@ -344,3 +344,58 @@ def test_status_counts_what_is_waiting_to_be_looked_up_again(tmp_path, capsys):
     (tmp_path / "config.toml").write_text('[paths]\ndb = "g.sqlite"\nout = "out"\n')
     assert cli.app(["--config", str(tmp_path / "config.toml"), "status"]) == 0
     assert "(re-check)" in capsys.readouterr().out
+
+
+class TestAFailedLookupIsNotAVerdict:
+    """It was stored as one. `faces` skipped the row ever after, and `index` only
+    requeues what its window returns, so one 502 hid a photo until somebody
+    thought of `--full` -- and `run` had told them that a re-run retries."""
+
+    class Flaky(FakeFaces):
+        def __init__(self, boxes, failing):
+            super().__init__(boxes)
+            self.failing = set(failing)
+
+        async def faces_for_asset(self, asset_id):
+            found = await super().faces_for_asset(asset_id)
+            if asset_id in self.failing:
+                raise RuntimeError("502 Bad Gateway")
+            return found
+
+    @pytest.fixture()
+    def conn(self, conn):
+        for i in range(6, 21):
+            add_asset(conn, f"a{i}")
+        return conn
+
+    def look(self, conn, failing=()):
+        boxes = {f"a{i}": (10, 10, 30, 30) for i in range(1, 21)}
+        client = self.Flaky(boxes, failing)
+        lines: list[str] = []
+        result = asyncio.run(pipeline.stage_faces(client, conn, PERSON, lines.append))
+        return client.asked, result, "\n".join(lines)
+
+    def test_the_next_run_asks_again_and_only_about_that_one(self, conn):
+        _, result, said = self.look(conn, failing=["a7"])
+        assert result == (19, 1) and "1 failed, to be tried again next run" in said
+        assert pipeline.pending_counts(conn)["faces"] == 1
+        assert pipeline.eventual_workload(conn)["faces"] == 1
+
+        asked, result, _ = self.look(conn)
+        assert asked == ["a7"] and result == (1, 0)
+        assert face(conn, "a7")["status"] == "ok"
+        assert self.look(conn)[0] == []
+
+    def test_a_photo_that_always_fails_does_not_stop_every_run(self, conn):
+        """Alone in the queue it is a stage with nothing to show for itself,
+        which is what `_abort_if_hopeless` stops a run for."""
+        self.look(conn, failing=["a7"])
+        for _ in range(2):
+            asked, result, _ = self.look(conn, failing=["a7"])
+            assert asked == ["a7"] and result == (0, 1)
+
+    def test_a_lookup_that_never_worked_stops_the_second_run_too(self, conn):
+        everything = [f"a{i}" for i in range(1, 21)]
+        for _ in range(2):
+            with pytest.raises(pipeline.StageFailed, match="502"):
+                self.look(conn, failing=everything)

@@ -14,7 +14,7 @@ import sys
 import urllib.request
 from pathlib import Path
 
-from . import analyze, config, db, metrics, morph, pipeline, review, select, timing
+from . import analyze, config, db, find, metrics, morph, pipeline, review, select, timing
 from .encode import FFmpegMissing
 from .immich import (
     ANY,
@@ -392,8 +392,7 @@ def _select_frames(cfg: config.Config, conn, cadence: str | None = None) -> tupl
             "buckets fall through to the next best")
 
     cadence = _cadence(cfg, cadence)
-    per_bucket = int(cfg.get("select", "per_bucket", 1))
-    alternates = int(cfg.get("select", "alternates", 4))
+    per_bucket, alternates = _depth(cfg)
     frames = select.select_frames(conn, cadence, per_bucket, alternates)
     log(f"  select: {frames} frames (cadence={cadence}, {per_bucket} per bucket)")
     if alternates:
@@ -408,6 +407,12 @@ def _select_frames(cfg: config.Config, conn, cadence: str | None = None) -> tupl
 def _cadence(cfg: config.Config, override: str | None) -> str:
     """The cadence a run will actually use: the flag if given, else the config."""
     return override or str(cfg.get("select", "cadence", "week"))
+
+
+def _depth(cfg: config.Config) -> tuple[int, int]:
+    """How many photos of each bucket are encoded, and how many more are prepared."""
+    return (int(cfg.get("select", "per_bucket", 1)),
+            int(cfg.get("select", "alternates", 4)))
 
 
 def _check_cadence(cfg: config.Config, conn, override: str | None) -> None:
@@ -429,25 +434,34 @@ def cmd_align(args: argparse.Namespace) -> None:
     # The contact sheet is a view of these frames, so whatever rewrites them
     # rewrites it. `select && align && encode` -- the advice given in four
     # places -- has no `review` in it, and the page it left behind still showed
-    # the selection from before the rejections it was meant to apply.
+    # the selection from before the rejections it was meant to apply. The
+    # rejects page goes with it, because the two are read as one account of the
+    # library: with only the sheet rewritten, a photo a tightened threshold had
+    # just dropped was on neither.
     try:
         out_dir = cfg.path("out")
     except KeyError:
         # Without `paths.out` there is no sheet to keep in step, and `align`
         # never needed one before it started writing it.
         return
-    sheet = out_dir / "contact-sheet.html"
-    review.write_contact_sheet(conn, sheet, _manual_rejects(cfg))
-    log(f"  align: rewrote {sheet} to match")
+    _write_pages(cfg, conn, out_dir)
+    log(f"  align: rewrote contact-sheet.html and rejects.html in {out_dir} to match")
+
+
+def _write_pages(cfg: config.Config, conn, out_dir: Path) -> tuple[int, int]:
+    """Both review pages, always together. Returns (accepted, reject samples)."""
+    manual = _manual_rejects(cfg)
+    return (
+        review.write_contact_sheet(conn, out_dir / "contact-sheet.html", manual),
+        review.write_rejects_gallery(conn, out_dir / "rejects.html",
+                                     limits=cfg.section("filter"), manual=manual),
+    )
 
 
 def cmd_review(args: argparse.Namespace) -> None:
     cfg, conn = _open(args)
     out_dir = cfg.path("out")
-    manual = _manual_rejects(cfg)
-    accepted = review.write_contact_sheet(conn, out_dir / "contact-sheet.html", manual)
-    rejected = review.write_rejects_gallery(conn, out_dir / "rejects.html",
-                                            limits=cfg.section("filter"), manual=manual)
+    accepted, rejected = _write_pages(cfg, conn, out_dir)
     log(f"  contact sheet: {accepted} frames -> {out_dir / 'contact-sheet.html'}")
     log(f"  rejects gallery: {rejected} samples -> {out_dir / 'rejects.html'}")
 
@@ -790,6 +804,16 @@ def cmd_status(args: argparse.Namespace) -> None:
                 f" +{r['assets_indexed'] or 0}")
 
 
+def cmd_find(args: argparse.Namespace) -> None:
+    cfg, conn = _open(args)
+    per_bucket, alternates = _depth(cfg)
+    settings = find.Settings(cfg.section("filter"), _manual_rejects(cfg),
+                             _cadence(cfg, args.cadence), per_bucket, alternates)
+    for line in find.report(conn, args.photo, settings,
+                            name_accounts=len(_sources(cfg)) > 1):
+        log(line)
+
+
 def cmd_run(args: argparse.Namespace) -> None:
     """The whole pipeline. A bare `run` is implicitly incremental."""
     cfg, conn = _open(args)
@@ -937,6 +961,11 @@ def build_parser() -> argparse.ArgumentParser:
     enc.add_argument("--force", action="store_true",
                      help="re-render even if the video is already up to date")
     add("status", cmd_status, "show manifest counts and the stored watermark")
+    p = add("find", cmd_find, "say where one photo went, and why it is on neither page")
+    p.add_argument("photo", help="its address in Immich, its id, its file name, "
+                                 "or a date (2024-05-17)")
+    p.add_argument("--cadence", default=None, choices=list(select.CADENCES),
+                   help="if you pass one to select or run")
     return parser
 
 

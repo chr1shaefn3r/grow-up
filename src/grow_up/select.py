@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import calendar
 import sqlite3
+from collections import Counter
+from dataclasses import dataclass
 from datetime import date, datetime
 
 # The day-of-month correction lives in one place. Re-deriving it here would give
@@ -128,6 +130,14 @@ def bucket_key(when: datetime | date, cadence: str, birth: date | None = None) -
 MANUAL = "manual"
 
 
+def measured(row: sqlite3.Row):
+    """The stored measurements of one photo, as the filters expect them."""
+    from .metrics import FaceMetrics
+
+    return FaceMetrics(**{k: row[k] for k in row.keys()
+                          if k in FaceMetrics.__dataclass_fields__})
+
+
 def apply_filters(conn: sqlite3.Connection, limits: dict, weights: dict,
                   manual: frozenset[str] | set[str] = frozenset()) -> tuple[int, int]:
     """Re-evaluate hard filters and scores from stored metrics.
@@ -145,16 +155,14 @@ def apply_filters(conn: sqlite3.Connection, limits: dict, weights: dict,
     leaves `manual` counting the useful quantity: photos you dropped that the
     filters would have kept.
     """
-    from .metrics import FaceMetrics, composite_score, hard_reject
+    from .metrics import composite_score, hard_reject
 
     rows = conn.execute("SELECT * FROM metrics").fetchall()
     stamp = iso_z(now_utc())
     kept = 0
     updates = []
     for row in rows:
-        data = {k: row[k] for k in row.keys()
-                if k in FaceMetrics.__dataclass_fields__}
-        m = FaceMetrics(**data)
+        m = measured(row)
         m.reject_reason = hard_reject(m, limits)
         if m.reject_reason is None and row["asset_id"] in manual:
             m.reject_reason = MANUAL
@@ -167,6 +175,49 @@ def apply_filters(conn: sqlite3.Connection, limits: dict, weights: dict,
         " WHERE asset_id = ?", updates
     )
     return kept, len(rows)
+
+
+@dataclass(frozen=True)
+class Placed:
+    """Where one photo that passed the filters stands in its bucket."""
+
+    asset_id: str
+    bucket: str
+    rank: int                  # 0 is the best of the bucket
+    score: float
+
+
+def placings(conn: sqlite3.Connection, cadence: str) -> list[Placed]:
+    """Every photo that passed the filters, best first, placed in its bucket.
+
+    The whole of each bucket, not just the part `select_frames` keeps. What it
+    leaves behind passed every filter and so is on no page, and `grow-up find`
+    has to say where such a photo stands by the ranking that left it out rather
+    than by a second one. A photo without a usable date has no bucket and is
+    not here.
+    """
+    if cadence not in CADENCES:
+        raise ValueError(f"unknown cadence {cadence!r}; expected one of {CADENCES}")
+    born = require_birth_date(conn) if cadence == BIRTHDAY_MONTHS else None
+
+    rows = conn.execute(
+        "SELECT m.asset_id, m.score, a.local_datetime"
+        "  FROM metrics m JOIN assets a ON a.id = m.asset_id"
+        " WHERE m.reject_reason IS NULL AND m.score IS NOT NULL"
+        " ORDER BY m.score DESC"
+    ).fetchall()
+
+    sizes: dict[str, int] = {}
+    placed = []
+    for row in rows:
+        when = parse_when(row["local_datetime"])
+        if when is None:
+            continue
+        key = bucket_key(when, cadence, born)
+        rank = sizes.get(key, 0)
+        sizes[key] = rank + 1
+        placed.append(Placed(row["asset_id"], key, rank, row["score"]))
+    return placed
 
 
 def select_frames(conn: sqlite3.Connection, cadence: str, per_bucket: int,
@@ -186,35 +237,17 @@ def select_frames(conn: sqlite3.Connection, cadence: str, per_bucket: int,
     called them all empty, while the next run put that unseen photo in the
     video.
     """
-    if cadence not in CADENCES:
-        raise ValueError(f"unknown cadence {cadence!r}; expected one of {CADENCES}")
-    # Resolved before the read and well before the DELETE below: a run that
-    # cannot bucket must leave the previous selection intact rather than empty
-    # the table and then fail.
-    born = require_birth_date(conn) if cadence == BIRTHDAY_MONTHS else None
-
-    rows = conn.execute(
-        "SELECT m.asset_id, m.score, a.local_datetime"
-        "  FROM metrics m JOIN assets a ON a.id = m.asset_id"
-        " WHERE m.reject_reason IS NULL AND m.score IS NOT NULL"
-        " ORDER BY m.score DESC"
-    ).fetchall()
+    # Placed well before the DELETE below: a run that cannot bucket must leave
+    # the previous selection intact rather than empty the table and then fail.
+    placed = placings(conn, cadence)
 
     depth = per_bucket + max(0, alternates)
-    sizes: dict[str, int] = {}
-    chosen: list[tuple[str, str, int, int]] = []
+    # Counted past `depth` too: those are the photos the contact sheet cannot
+    # show, and the reason a bucket it calls exhausted may not be.
+    sizes = Counter(p.bucket for p in placed)
+    chosen = [(p.asset_id, p.bucket, p.rank, int(p.rank >= per_bucket))
+              for p in placed if p.rank < depth]
     stamp = iso_z(now_utc())
-    for row in rows:
-        when = parse_when(row["local_datetime"])
-        if when is None:
-            continue
-        key = bucket_key(when, cadence, born)
-        rank = sizes.get(key, 0)
-        # Counted past `depth` too: those are the photos the contact sheet
-        # cannot show, and the reason a bucket it calls exhausted may not be.
-        sizes[key] = rank + 1
-        if rank < depth:
-            chosen.append((row["asset_id"], key, rank, int(rank >= per_bucket)))
 
     with conn:
         conn.execute("BEGIN")

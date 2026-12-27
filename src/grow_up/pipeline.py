@@ -219,7 +219,7 @@ def eventual_workload(conn: sqlite3.Connection) -> dict[str, int]:
         return int(conn.execute(sql).fetchone()[0])
 
     total = scalar("SELECT count(*) FROM assets")
-    checked = scalar("SELECT count(*) FROM faces WHERE stale = 0")
+    checked = scalar("SELECT count(*) FROM faces WHERE stale = 0 AND status != 'error'")
     usable = scalar("SELECT count(*) FROM faces WHERE status = 'ok' AND stale = 0")
     downloaded = scalar("SELECT count(*) FROM downloads")
     analyzed = scalar("SELECT count(*) FROM metrics")
@@ -232,6 +232,13 @@ def eventual_workload(conn: sqlite3.Connection) -> dict[str, int]:
         "fetch": max(0, expected - downloaded),
         "analyze": max(0, expected - analyzed),
     }
+
+
+# An asset `faces` still owes an answer about: never asked, contradicted since by
+# the person search, or asked when Immich did not answer. The last is not a
+# verdict. Stored as one, a single 502 took that photo out of every later run,
+# with nothing on either review page to show for it.
+NEEDS_LOOKUP = "(f.asset_id IS NULL OR f.stale = 1 OR f.status = 'error')"
 
 
 def pending_counts(conn: sqlite3.Connection,
@@ -251,7 +258,7 @@ def pending_counts(conn: sqlite3.Connection,
     return {
         "faces": count(
             "SELECT count(*) FROM assets a LEFT JOIN faces f ON f.asset_id = a.id"
-            " WHERE (f.asset_id IS NULL OR f.stale = 1)"),
+            f" WHERE {NEEDS_LOOKUP}"),
         "fetch": count(
             "SELECT count(*) FROM assets a"
             "  JOIN faces f ON f.asset_id = a.id AND f.status = 'ok'"
@@ -305,31 +312,37 @@ async def stage_faces(client: ImmichClient, conn: sqlite3.Connection, person_id:
                       label: str = "faces") -> tuple[int, int]:
     """Fetch the subject's face box per asset. Immich associates it, so no recognition.
 
-    Looks up assets with no verdict yet, and those `index` requeued because the
-    person search contradicted their verdict. A requeued asset brings its old
-    box along: if the new one differs, the measurements taken around the old
-    one are dropped, or `analyze` -- which skips anything already measured --
-    would keep numbers about somebody else's face, and `select` would use them.
+    Looks up assets with no verdict yet, those whose last lookup failed, and those
+    `index` requeued because the person search contradicted their verdict. A
+    requeued asset brings its old box along: if the new one differs, the
+    measurements taken around the old one are dropped, or `analyze` -- which
+    skips anything already measured -- would keep numbers about somebody else's
+    face, and `select` would use them.
     """
     where, params = _source_clause(source)
     pending = conn.execute(
         "SELECT a.id, f.status AS was_status, f.x1 AS was_x1, f.y1 AS was_y1,"
         "       f.x2 AS was_x2, f.y2 AS was_y2"
         "  FROM assets a LEFT JOIN faces f ON f.asset_id = a.id"
-        " WHERE (f.asset_id IS NULL OR f.stale = 1)" + where + _limit_clause(limit),
+        f" WHERE {NEEDS_LOOKUP}" + where + _limit_clause(limit),
         params,
     ).fetchall()
     if not pending:
         log("  faces: nothing new to look up")
         return 0, 0
 
-    rechecks = sum(1 for row in pending if row["was_status"] is not None)
+    retries = sum(1 for row in pending if row["was_status"] == "error")
+    if retries:
+        log(f"  faces: {retries} of {len(pending)} are tried again, because the last "
+            "lookup failed")
+    rechecks = sum(1 for row in pending if row["was_status"] not in (None, "error"))
     if rechecks:
         log(f"  faces: {rechecks} of {len(pending)} are looked up again, because the "
             "person search contradicts what was stored")
     sem = asyncio.Semaphore(concurrency)
     ok = missing = remeasure = 0
     errors: list[str] = []
+    first_failures: list[str] = []
     lock = asyncio.Lock()
     # `pending` is capped by --limit; the summary should still report position
     # in the whole job, so ask how much is outstanding overall.
@@ -351,8 +364,9 @@ async def stage_faces(client: ImmichClient, conn: sqlite3.Connection, person_id:
                         " n_candidates, fetched_at) VALUES (?, 'error', ?, 0, 0, ?)",
                         (asset_id, person_id, db.iso_z(db.now_utc())),
                     )
-                    missing += 1
                     errors.append(str(exc))
+                    if row["was_status"] != "error":
+                        first_failures.append(str(exc))
                 _log_error(bar.log, errors, f"faces {asset_id}", exc)
                 bar.advance(failed=1)
                 return
@@ -382,12 +396,20 @@ async def stage_faces(client: ImmichClient, conn: sqlite3.Connection, person_id:
 
     await asyncio.gather(*(one(row) for row in pending))
     bar.close()
-    log(f"  faces: {ok} found, {missing} without a usable detection")
+    log(f"  faces: {ok} found, {missing} without a usable detection"
+        + (f", {len(errors)} failed, to be tried again next run" if errors else ""))
     if remeasure:
         log(f"  faces: {remeasure} photo(s) now have a different face box, so their "
             "measurements were dropped and `analyze` takes them again")
-    _abort_if_hopeless("face lookup", ok, errors, len(pending))
-    return ok, missing
+    # One photo Immich can never answer for is retried on every run, and alone in
+    # the queue it is a lookup stage that achieved nothing. That must not stop
+    # every run from then on, so a repeat counts against the stage only while no
+    # lookup has ever worked -- when it is the endpoint that is broken.
+    works = conn.execute("SELECT 1 FROM faces WHERE status = 'ok' LIMIT 1").fetchone()
+    blocking = first_failures if works else errors
+    _abort_if_hopeless("face lookup", ok, blocking,
+                       len(pending) - (len(errors) - len(blocking)))
+    return ok, missing + len(errors)
 
 
 def _discard_superseded_metrics(conn: sqlite3.Connection, before: sqlite3.Row,
