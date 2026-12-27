@@ -96,6 +96,8 @@ CREATE TABLE IF NOT EXISTS selection (
     bucket_size INTEGER,                     -- photos in the bucket that passed the
                                              -- filters, prepared or not; NULL from
                                              -- a select that predates counting them
+    unpinned_rank INTEGER,                   -- its rank by score alone, which is what
+                                             -- it falls back to without its pin
     selected_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS selection_bucket ON selection (bucket);
@@ -191,7 +193,8 @@ ADDED_COLUMNS = {
     "metrics": (("span_w", "REAL"), ("span_up", "REAL"), ("span_down", "REAL"),
                 ("filtered_at", "TEXT")),
     "assets": (("source", "TEXT"),),
-    "selection": (("alternate", "INTEGER NOT NULL DEFAULT 0"), ("bucket_size", "INTEGER")),
+    "selection": (("alternate", "INTEGER NOT NULL DEFAULT 0"), ("bucket_size", "INTEGER"),
+                  ("unpinned_rank", "INTEGER")),
     "faces": (("person_id", "TEXT"), ("stale", "INTEGER NOT NULL DEFAULT 0")),
 }
 

@@ -802,7 +802,7 @@ def stage_encode(conn: sqlite3.Connection, out_dir: Path, encode_cfg: dict,
     # promoting, because promotion needs `select` and `align` to run again.
     # Anything this filter actually removes is therefore a rejection `select`
     # has not seen, which `_warn_about_unpromoted` reports.
-    rejects = review.load_manual_rejects(out_dir / "rejects.json")
+    choices = review.load_choices(out_dir / "rejects.json")
     # `align` warps the runner-ups too, so the contact sheet can show what a
     # rejection would promote. They have frames rows like any other, and the
     # join to selection is the only thing keeping them out of the video.
@@ -811,10 +811,16 @@ def stage_encode(conn: sqlite3.Connection, out_dir: Path, encode_cfg: dict,
         "  JOIN assets a ON a.id = f.asset_id"
         "  JOIN selection s ON s.asset_id = f.asset_id"
         " WHERE s.alternate = 0 ORDER BY f.seq ASC").fetchall()
-    kept = [r for r in rows if r["asset_id"] not in rejects]
+    kept = [r for r in rows if r["asset_id"] not in choices.rejected]
     frames = [Path(r["path"]) for r in kept]
 
     _warn_about_unpromoted(rows, kept, log)
+    # A pin cannot be honoured here at all: the photo may not even be aligned.
+    unapplied = len(select.pins_unapplied(conn, choices.pinned))
+    if unapplied:
+        log(f"  ! encode: {unapplied} photo(s) were pinned since the last select, so this "
+            "video does not have them yet.")
+        log("    Run: grow-up select && grow-up align && grow-up encode")
     if not frames:
         raise RuntimeError("no frames left to encode")
 

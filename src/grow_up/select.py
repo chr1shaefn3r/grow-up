@@ -5,6 +5,7 @@ from __future__ import annotations
 import calendar
 import sqlite3
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 
@@ -183,46 +184,70 @@ class Placed:
 
     asset_id: str
     bucket: str
-    rank: int                  # 0 is the best of the bucket
-    score: float
+    rank: int                  # 0 comes first in the bucket
+    score: float | None        # None for a pinned photo the filters reject
+    unpinned_rank: int | None  # its rank by score alone; None when only a pin
+                               # keeps it here
 
 
-def placings(conn: sqlite3.Connection, cadence: str) -> list[Placed]:
-    """Every photo that passed the filters, best first, placed in its bucket.
+def placings(conn: sqlite3.Connection, cadence: str,
+             pinned: Sequence[str] = ()) -> list[Placed]:
+    """Every photo with a place in the timeline, in order, placed in its bucket.
 
     The whole of each bucket, not just the part `select_frames` keeps. What it
     leaves behind passed every filter and so is on no page, and `grow-up find`
     has to say where such a photo stands by the ranking that left it out rather
     than by a second one. A photo without a usable date has no bucket and is
     not here.
+
+    `pinned` photos come first, whatever they score and whether or not they pass
+    the filters: they were pinned because of what is in them, which no
+    measurement knows. The one thing a pin cannot stand in for is a face, since
+    without eyes there is nothing to align. Of two in one bucket the later pin
+    leads -- pinning a second photo is changing your mind, and the first is
+    still there to go back to. Pins made week by week also meet this way when
+    the cadence becomes a month.
+
+    The filters' verdict stays on the photo's metrics. A pin overrides it here,
+    at the one place it matters, so the filter outcome and the threshold tuner
+    keep meaning what they say.
     """
     if cadence not in CADENCES:
         raise ValueError(f"unknown cadence {cadence!r}; expected one of {CADENCES}")
     born = require_birth_date(conn) if cadence == BIRTHDAY_MONTHS else None
 
     rows = conn.execute(
-        "SELECT m.asset_id, m.score, a.local_datetime"
+        "SELECT m.asset_id, m.score, m.detected, m.reject_reason, a.local_datetime"
         "  FROM metrics m JOIN assets a ON a.id = m.asset_id"
-        " WHERE m.reject_reason IS NULL AND m.score IS NOT NULL"
         " ORDER BY m.score DESC"
     ).fetchall()
 
-    sizes: dict[str, int] = {}
-    placed = []
+    strength = {asset_id: n for n, asset_id in enumerate(pinned)}
+    passed: Counter[str] = Counter()
+    standing = []
     for row in rows:
+        passes = row["reject_reason"] is None and row["score"] is not None
         when = parse_when(row["local_datetime"])
-        if when is None:
+        if when is None or not (passes or row["asset_id"] in strength and row["detected"]):
             continue
         key = bucket_key(when, cadence, born)
-        rank = sizes.get(key, 0)
-        sizes[key] = rank + 1
-        placed.append(Placed(row["asset_id"], key, rank, row["score"]))
+        standing.append((row, key, passed[key] if passes else None))
+        passed[key] += int(passes)
+
+    # Stable, so everything without a pin stays in the order of its score.
+    standing.sort(key=lambda entry: -strength.get(entry[0]["asset_id"], -1))
+    sizes: Counter[str] = Counter()
+    placed = []
+    for row, key, unpinned_rank in standing:
+        placed.append(Placed(row["asset_id"], key, sizes[key], row["score"], unpinned_rank))
+        sizes[key] += 1
     return placed
 
 
 def select_frames(conn: sqlite3.Connection, cadence: str, per_bucket: int,
-                  alternates: int = 0) -> int:
-    """Pick the top-scoring frames per time bucket into the `selection` table.
+                  alternates: int = 0, pinned: Sequence[str] = ()) -> int:
+    """Pick the first frames of each time bucket into the `selection` table:
+    what is pinned there, then the best by score.
 
     Returns how many will be *encoded*. Beyond those, `alternates` runner-ups per
     bucket are recorded with `alternate = 1`: they get warped so the contact
@@ -239,26 +264,69 @@ def select_frames(conn: sqlite3.Connection, cadence: str, per_bucket: int,
     """
     # Placed well before the DELETE below: a run that cannot bucket must leave
     # the previous selection intact rather than empty the table and then fail.
-    placed = placings(conn, cadence)
+    placed = placings(conn, cadence, pinned)
 
     depth = per_bucket + max(0, alternates)
     # Counted past `depth` too: those are the photos the contact sheet cannot
     # show, and the reason a bucket it calls exhausted may not be.
     sizes = Counter(p.bucket for p in placed)
-    chosen = [(p.asset_id, p.bucket, p.rank, int(p.rank >= per_bucket))
-              for p in placed if p.rank < depth]
+    # A pinned photo is kept past `depth` as well. Off the page it could not be
+    # unpinned there, and `pins_unapplied` could not tell it from one that this
+    # stage has never seen.
+    keep = set(pinned)
+    chosen = [(p.asset_id, p.bucket, p.rank, int(p.rank >= per_bucket), p.unpinned_rank)
+              for p in placed if p.rank < depth or p.asset_id in keep]
     stamp = iso_z(now_utc())
 
     with conn:
         conn.execute("BEGIN")
         conn.execute("DELETE FROM selection")
         conn.executemany(
-            "INSERT INTO selection (asset_id, bucket, rank, alternate, bucket_size,"
-            " selected_at) VALUES (?, ?, ?, ?, ?, ?)",
-            [(asset_id, key, rank, alternate, sizes[key], stamp)
-             for asset_id, key, rank, alternate in chosen],
+            "INSERT INTO selection (asset_id, bucket, rank, alternate, unpinned_rank,"
+            " bucket_size, selected_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [(*row, sizes[row[1]], stamp) for row in chosen],
         )
     return sum(1 for row in chosen if not row[3])
+
+
+def pins_left_out(conn: sqlite3.Connection, pinned: Sequence[str]) -> list[str]:
+    """The pinned photos that the current selection does not put in the video.
+
+    A pin is a promise, so one that cannot be kept has to be said out loud: the
+    photo has no face to align, no date, or shares its bucket with a later pin.
+    """
+    encoded = {row["asset_id"] for row in conn.execute(
+        "SELECT asset_id FROM selection WHERE alternate = 0")}
+    return [asset_id for asset_id in pinned if asset_id not in encoded]
+
+
+def pins_unapplied(conn: sqlite3.Connection, pinned: Sequence[str]) -> list[str]:
+    """The pins made since the last `select`, which its selection knows nothing of.
+
+    Not simply those left out of the video, or a photo that can never be aligned
+    would ask for another `select` for ever.
+    """
+    strength = {asset_id: n for n, asset_id in enumerate(pinned)}
+    rows = conn.execute("SELECT asset_id, bucket, alternate FROM selection").fetchall()
+    here = {row["asset_id"]: row for row in rows}
+    # The weakest claim among each bucket's encoded photos: -1 is no pin at all.
+    weakest: dict[str, int] = {}
+    for row in rows:
+        if not row["alternate"]:
+            claim = strength.get(row["asset_id"], -1)
+            weakest[row["bucket"]] = min(claim, weakest.get(row["bucket"], claim))
+
+    def unapplied(asset_id: str) -> bool:
+        row = here.get(asset_id)
+        if row is not None:
+            return bool(row["alternate"]) and (
+                weakest.get(row["bucket"], -1) < strength[asset_id])
+        photo = conn.execute(
+            "SELECT a.local_datetime FROM metrics m JOIN assets a ON a.id = m.asset_id"
+            " WHERE m.asset_id = ? AND m.detected = 1", (asset_id,)).fetchone()
+        return photo is not None and parse_when(photo["local_datetime"]) is not None
+
+    return [asset_id for asset_id in pinned if unapplied(asset_id)]
 
 
 def selected_in_order(conn: sqlite3.Connection) -> list[sqlite3.Row]:

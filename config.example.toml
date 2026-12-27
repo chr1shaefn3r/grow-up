@@ -104,7 +104,7 @@ workers = 0
 # default; set true (or pass --verbose) when diagnosing the model itself.
 verbose = false
 
-# Hard filters. Anything failing one of these never becomes a frame.
+# Hard filters. Anything failing one of these never becomes a frame, unless you pin it.
 # Loosen these first if the rejects gallery is full of frames you would have kept.
 # `out/rejects.html` has a slider per threshold that previews the effect of a
 # change before you make it here.

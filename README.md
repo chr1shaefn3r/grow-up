@@ -119,7 +119,7 @@ because every metric is stored per asset:
 | What you changed | What to re-run | Cost |
 |---|---|---|
 | `[filter]` thresholds, `[score]` weights, `[select]` cadence | `grow-up select` | sub-second |
-| a rejection in `rejects.json` | `grow-up select && grow-up align && grow-up encode` | a warp pass |
+| a rejection or a pin in `rejects.json` | `grow-up select && grow-up align && grow-up encode` | a warp pass |
 | `[align]` framing, `[output]` size | `grow-up align && grow-up encode` | a warp pass |
 | `analyze.effort` | `grow-up analyze --reanalyze` | a full re-analysis |
 
@@ -163,6 +163,7 @@ the last successful run.
 grow-up run          # everything: index → faces → fetch → analyze → select → align → review → encode
 grow-up status       # manifest counts, filter outcome, stored watermark, recent runs
 grow-up find <photo> # where one photo went, and what would bring it back
+grow-up pin <photo>  # keep one photo first in its bucket, whatever it scores
 ```
 
 Every stage is also runnable on its own and skips work the manifest already records,
@@ -512,7 +513,9 @@ When the thumbnails are too small to settle it, **compare** on a card — or `c`
 full-size viewer — fills the screen with that bucket's runner-ups side by side, four of
 them as a 2×2. Click one, or press its number, and it becomes the bucket's photo: the
 page rejects everything ranked ahead of it, which is exactly what makes `select` choose
-it on the next run. Escape closes without changing anything.
+it on the next run. Escape closes without changing anything. In a bucket with a pinned
+photo, a choice is a [pin](#pinning-a-photo-that-has-to-be-there) instead, since no
+rejection gets a photo past one.
 
 **More runner-ups than one screen holds.** Four is all a screen shows, at the size that
 makes a half-closed eye visible, so more runner-ups add pages rather than shrinking
@@ -534,10 +537,10 @@ The windows outlive a reload. After `grow-up select && grow-up align`, reload th
 and it finds them again by itself, still on their monitors. Close one and its runner-ups
 move to a later page on the screens that are left. Pick 1 and the extra windows close.
 
-The page opens with your existing rejections already marked, and shows them in a strip
-below the accepted frames; click one to keep it again. That seeding matters: the download
+The page opens with your existing rejections and pins already marked, and shows the
+rejected photos in a strip below the accepted frames; click one to keep it again. That seeding matters: the download
 replaces the whole file, so without it a second visit would quietly discard everything
-you decided on the first.
+you decided on the first. `Clear rejections` leaves the pins alone.
 
 `grow-up align` rewrites the page as it finishes, and `rejects.html` with it, so after
 `grow-up select && grow-up align && grow-up encode` a reload shows the new picks. A tab
@@ -547,6 +550,44 @@ the selection shows as a broken image rather than as somebody else's week.
 
 `rejects.json` is the one thing in `out/` that cannot be regenerated — it exists only
 because you looked at every frame. Worth keeping if you ever clear that directory.
+
+### Pinning a photo that has to be there
+
+Some photos belong in the video whatever anything measured about them says. **pin** on a
+card, on a photo in compare, or `p` in the full-size viewer makes one first in its
+bucket and keeps it there. Then download `rejects.json`, which holds the pins as well as
+the rejections, and apply it the same way:
+
+```bash
+grow-up select && grow-up align && grow-up encode
+```
+
+Choosing a photo in compare looks similar and does less. It rejects what is ahead of the
+photo today, so a better one taken later still takes the bucket. A pin holds against:
+
+- **Any score**, including photos that arrive in a later run.
+- **Every filter.** A pinned photo can be blurred, turned away or half asleep.
+- **A change of cadence.** The photo stays first in whichever bucket it lands in.
+
+If two pinned photos share a bucket, the one you pinned last leads and the other stays a
+runner-up. That is what happens to pins made week by week when you switch to months;
+`per_bucket = 2` shows both. Unpinning puts the bucket back to its order by score.
+Rejecting a pinned photo unpins it.
+
+The photo you want often has no card, because a filter rejected it or because it scored
+too low to be prepared. Pin that one from the command line, with a file name or anything
+else `grow-up find` takes, as long as it matches one photo:
+
+```bash
+grow-up pin IMG_4711.HEIC
+grow-up pin IMG_4711.HEIC --remove
+```
+
+If the contact sheet is open in a browser at the time, reload it before downloading from
+it again: its download replaces the file, and it does not know about the new pin yet.
+
+One thing a pin cannot do is align a photo in which no face was found. `select` names any
+pinned photo that is not in the video, and `grow-up find` says why.
 
 ### A photo is on neither page
 
@@ -562,9 +603,9 @@ grow-up find 2024-05-17                            # everything from that day
 ```
 IMG_4711.HEIC  2024-05-17  0b6f2c1e-…
   Passed every filter, but is on neither page: it ranks 11 of 12 in 2024-W20, and the contact sheet gets the best 5.
-  Its score is 0.884; the best there, IMG_4702.HEIC, has 0.907.
-  To see it, set `alternates = 10` under [select] in config.toml and run `grow-up select && grow-up align`.
-  Then choose it in compare, like any runner-up. Every bucket gets that many prepared, so `align` takes longer.
+  Its score is 0.884. First there is IMG_4702.HEIC (2024-05-13), with 0.907.
+  To put it in the video, pin it: `grow-up pin 0b6f2c1e-…`, then `grow-up select && grow-up align && grow-up encode`.
+  To only see it beside the others, set `alternates = 10` under [select] in config.toml and run `grow-up select && grow-up align`. Every bucket gets that many prepared, so `align` takes longer.
   file: data/originals/0b6f2c1e-….heic
 ```
 
@@ -654,6 +695,7 @@ Outside that sequence:
 | `trial` | Runs stages 2–8 over a sample and projects the full run. `--compare` measures the effort levels instead. |
 | `status` | Manifest counts, filter outcome, stored watermark, recent runs. |
 | `find` | Says where one photo went: how far it got, why no further, and which page it is on. |
+| `pin` | Keeps one photo first in its bucket, [whatever it scores](#pinning-a-photo-that-has-to-be-there). `--remove` undoes it. |
 | `doctor` | Probes each Immich endpoint once and reports exactly what came back. |
 
 ## Troubleshooting

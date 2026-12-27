@@ -24,13 +24,14 @@ from pathlib import Path
 from . import select
 from .immich import UUID
 from .metrics import RULES, FaceMetrics, hard_reject, violates
-from .review import MAX_REJECT_SAMPLES, PER_SCREEN
+from .review import MAX_REJECT_SAMPLES, PER_SCREEN, Choices
 
 # A day can hold dozens of photos. Past this many, a narrower question is more
 # use than a longer answer.
 MAX_SHOWN = 20
 
 APPLY = "`grow-up select && grow-up align`"
+RENDER = "`grow-up select && grow-up align && grow-up encode`"
 
 
 @dataclass(frozen=True)
@@ -38,7 +39,7 @@ class Settings:
     """What the last `select` should have used, for judging what it did."""
 
     limits: dict
-    manual: frozenset[str] | set[str]
+    choices: Choices
     cadence: str
     per_bucket: int
     alternates: int
@@ -97,6 +98,12 @@ def report(conn: sqlite3.Connection, query: str, settings: Settings,
                     "address in Immich narrows it down."]
 
 
+def describe(conn: sqlite3.Connection, asset_id: str) -> str:
+    """One photo in a few words, for a message that mentions it."""
+    asset = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
+    return f"{_name(asset)} ({_date(asset)})" if asset else asset_id
+
+
 def _name(asset: sqlite3.Row) -> str:
     return asset["original_file_name"] or "(no file name)"
 
@@ -132,11 +139,13 @@ def explain(conn: sqlite3.Connection, asset: sqlite3.Row, settings: Settings) ->
     measured = select.measured(row)
     decided = row["reject_reason"]
     now = hard_reject(measured, settings.limits) or (
-        select.MANUAL if asset["id"] in settings.manual else None)
+        select.MANUAL if asset["id"] in settings.choices.rejected else None)
     if now != decided:
         return [f"The last `grow-up select` made it {decided or 'accepted'}, but config.toml or "
                 f"rejects.json has changed since: it is now {now or 'accepted'}.",
                 f"Run {APPLY}, then ask again."]
+    if asset["id"] in settings.choices.pinned:
+        return _pinned(conn, asset, measured, decided, settings)
     if decided:
         return _rejected(conn, asset, measured, decided, settings)
     return _accepted(conn, asset, row["score"], settings)
@@ -161,6 +170,32 @@ def _not_analyzed(conn: sqlite3.Connection, asset_id: str) -> list[str]:
         return ["Never analyzed: it has not been downloaded. `grow-up run` tries again, "
                 "and says why if it fails."]
     return ["Downloaded, but not analyzed yet. Run `grow-up analyze`."]
+
+
+def _pinned(conn: sqlite3.Connection, asset: sqlite3.Row, m: FaceMetrics,
+            reason: str | None, settings: Settings) -> list[str]:
+    """A pin outranks every filter and score, so what is left to say is whether
+    it could be kept, and what stood in the way if not."""
+    if not m.detected:
+        return ["Pinned, but no face was found in it, so there are no eyes to align it by "
+                "and it cannot be in the video.", "A higher `analyze.effort` might find it."]
+    if select.parse_when(asset["local_datetime"]) is None:
+        return ["Pinned, but it has no date, so it has no place in the timeline.",
+                "Set its date in Immich, then run `grow-up run --full`."]
+    if asset["id"] in select.pins_unapplied(conn, settings.choices.pinned):
+        return ["Pinned since the last `grow-up select`, so it is not in the video yet.",
+                f"Run {RENDER}."]
+
+    chosen = _selected(conn, asset["id"])
+    lines = ["Pinned, so it comes before every photo in its bucket that is not."]
+    if reason:
+        lines.append(f"The filters would reject it: {reason}. The pin overrides them.")
+    if chosen["alternate"]:
+        # Nothing but a later pin gets ahead of a pin `select` has seen.
+        first = conn.execute("SELECT asset_id FROM selection WHERE bucket = ? AND rank = 0",
+                             (chosen["bucket"],)).fetchone()
+        lines.append(f"{describe(conn, first['asset_id'])} was pinned after it, and leads.")
+    return lines + _chosen(conn, chosen)
 
 
 def _rejected(conn: sqlite3.Connection, asset: sqlite3.Row, m: FaceMetrics, reason: str,
@@ -188,11 +223,13 @@ def _rejected(conn: sqlite3.Connection, asset: sqlite3.Row, m: FaceMetrics, reas
         lines.append(f"  {rule.label}: {values}, against {rule.limit} = "
                      f"{_number(settings.limits[rule.limit])}")
 
+    use = [f"To use it anyway, pin it: `grow-up pin {asset['id']}`, then {RENDER}."
+           ] if m.detected else []
     # In the order `review` lists them, or the count below would be a guess.
     filed = [r["asset_id"] for r in conn.execute(
         "SELECT m.asset_id FROM metrics m JOIN assets a ON a.id = m.asset_id"
         " WHERE m.reject_reason = ? ORDER BY a.local_datetime ASC, a.id ASC", (reason,))
-        if r["asset_id"] not in settings.manual]
+        if r["asset_id"] not in {*settings.choices.rejected, *settings.choices.pinned}]
     # Absent when it is in rejects.json too: that page leaves those out.
     if asset["id"] not in filed:
         return lines + ["You also rejected it by hand, so the contact sheet shows it, "
@@ -202,9 +239,9 @@ def _rejected(conn: sqlite3.Connection, asset: sqlite3.Row, m: FaceMetrics, reas
         return lines + [
             f"rejects.html does not show it. That page stops at the first "
             f"{MAX_REJECT_SAMPLES} of the {len(filed)} photos under {reason}, oldest "
-            f"first, and this is number {place}."]
+            f"first, and this is number {place}.", *use]
     return lines + [f"rejects.html shows it under {reason}. If it is not there, the page is "
-                    "out of date: run `grow-up review`."] + _undrawable(conn, asset)
+                    "out of date: run `grow-up review`.", *_undrawable(conn, asset), *use]
 
 
 def _undrawable(conn: sqlite3.Connection, asset: sqlite3.Row) -> list[str]:
@@ -223,12 +260,16 @@ def _number(value: float | None) -> str:
     return "none" if value is None else f"{value:.5g}"
 
 
-def _accepted(conn: sqlite3.Connection, asset: sqlite3.Row, score: float,
-              settings: Settings) -> list[str]:
-    chosen = conn.execute(
+def _selected(conn: sqlite3.Connection, asset_id: str) -> sqlite3.Row | None:
+    return conn.execute(
         "SELECT s.bucket, s.rank, s.alternate, f.path FROM selection s"
         "  LEFT JOIN frames f ON f.asset_id = s.asset_id WHERE s.asset_id = ?",
-        (asset["id"],)).fetchone()
+        (asset_id,)).fetchone()
+
+
+def _accepted(conn: sqlite3.Connection, asset: sqlite3.Row, score: float,
+              settings: Settings) -> list[str]:
+    chosen = _selected(conn, asset["id"])
     if chosen:
         return _chosen(conn, chosen)
 
@@ -237,7 +278,7 @@ def _accepted(conn: sqlite3.Connection, asset: sqlite3.Row, score: float,
                 "and is on neither page.",
                 "Set its date in Immich, then run `grow-up run --full`."]
 
-    placed = select.placings(conn, settings.cadence)
+    placed = select.placings(conn, settings.cadence, settings.choices.pinned)
     mine = next(p for p in placed if p.asset_id == asset["id"])
     depth = settings.per_bucket + max(0, settings.alternates)
     known = conn.execute("SELECT 1 FROM selection WHERE bucket = ?",
@@ -251,17 +292,17 @@ def _accepted(conn: sqlite3.Connection, asset: sqlite3.Row, score: float,
                 f"Run {APPLY}, then ask again. If you pass `--cadence` there, pass it here."]
 
     bucket = [p for p in placed if p.bucket == mine.bucket]
-    pick = conn.execute("SELECT * FROM assets WHERE id = ?",
-                        (bucket[0].asset_id,)).fetchone()
+    first = describe(conn, bucket[0].asset_id)
     return [
         f"Passed every filter, but is on neither page: it ranks {mine.rank + 1} of "
         f"{len(bucket)} in {mine.bucket}, and the contact sheet gets the best {depth}.",
-        f"Its score is {score:.3f}; the best there, {_name(pick)}, has "
-        f"{bucket[0].score:.3f}.",
-        f"To see it, set `alternates = {mine.rank + 1 - settings.per_bucket}` under [select] "
-        f"in config.toml and run {APPLY}.",
-        "Then choose it in compare, like any runner-up. Every bucket gets that many "
-        "prepared, so `align` takes longer.",
+        f"Its score is {score:.3f}. First there is {first}, "
+        + ("which is pinned." if bucket[0].asset_id in settings.choices.pinned
+           else f"with {bucket[0].score:.3f}."),
+        f"To put it in the video, pin it: `grow-up pin {asset['id']}`, then {RENDER}.",
+        f"To only see it beside the others, set `alternates = "
+        f"{mine.rank + 1 - settings.per_bucket}` under [select] in config.toml and run "
+        f"{APPLY}. Every bucket gets that many prepared, so `align` takes longer.",
     ]
 
 
@@ -271,7 +312,7 @@ def _chosen(conn: sqlite3.Connection, chosen: sqlite3.Row) -> list[str]:
         return [f"Chosen for {bucket}, but not aligned yet, so the contact sheet does not "
                 "have it. Run `grow-up align`."]
     if rank == 0:
-        return [f"In the video, as the best of {bucket}. It has its own card on the "
+        return [f"In the video, first in {bucket}. It has its own card on the "
                 "contact sheet."]
     # The card carries its first photo's date and nothing else to know it by.
     first = conn.execute(

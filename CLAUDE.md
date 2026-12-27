@@ -107,6 +107,9 @@ specifically to avoid. They all look like improvements.
 | Assume the two review pages add up to the library | The owner did, and lost a good photo between them. The contact sheet holds the best `per_bucket + alternates` of a bucket, and the rejects page the first 48 of each reason. A photo past either cut is on neither page, and nothing named it. `grow-up find` does. It must keep taking its ranking from `select.placings`, its rules from `metrics` and its limits from `review`: an explanation with its own idea of any of them sends the user to the wrong place. Rewrite both pages together as well. `align` rewrote only the sheet, so a photo that a tightened threshold had just dropped had left one page and not reached the other. | `test_for_every_photo_in_a_library`, `test_align_rewrites_both_pages` (`tests/test_find.py`) |
 | Read a full index only for what it returns | It enumerates the person completely, so what it leaves out is evidence too. Ignored, an untagged or deleted photo, or one indexed while the account was pointed at the wrong person, stays in the video for good. Every `ok` box in that account that the listing omits is withdrawn, with its metrics. Two conditions make this unsafe, and both are guarded: an incremental window omits nearly everything, and an empty result is likelier a wrong person id. A falling person count triggers the full listing, so untagging reaches the next `run` without anyone thinking of `--full`. | `TestAFullListingSettlesWhatItLeavesOut` (`tests/test_retagging.py`), `TestDriftDetection` (`tests/test_watermark.py`) |
 | Correct a face box and keep its metrics | `analyze` skips any asset that already has a metrics row, and `select` reads metrics without consulting `faces`. Numbers measured around the wrong face would outlive the correction and reach the video. `faces` drops them when a re-checked box comes back different, and only then, so a re-check that changes nothing costs no re-analysis. | `TestFacesActsOnTheRequeue` (`tests/test_retagging.py`) |
+| Implement a pin as a large score, or as a cleared `reject_reason` | Both live on `metrics`, and the filter outcome, the tuner and `find` all read them there as what was measured. A cleared reason counts a photo as passing that does not, and a score to win by has to be bigger than one nobody has taken yet. The pin is applied in `select.placings`, over an untouched verdict, and only a photo with no face is refused, because `align` has no eyes to place. | `TestAPinnedPhotoComesFirst` (`tests/test_pins.py`) |
+| Let the page fall back to the next candidate on it when a pin comes off | A pin can bring up a photo from rank 40, or one the filters reject. Unpinned, it goes back there, and the bucket goes to a photo the page may not hold. `selection.unpinned_rank` records where each photo stands by score alone, and `standsAlone` in the page's script believes a pick only when everybody ahead of it is on the page. Anything else is `N more after re-run`. Choosing in compare has the same limit, so where rejections cannot bring a photo up, it pins. | `TestThePageShowsWhatSelectWillDo` (`tests/test_pins.py`), which clicks at random and asks `select` after every click |
+| Write `rejects.json` from anywhere without rewriting the sheet | The sheet's download replaces the file with what the page was seeded with. A pin made by `grow-up pin` and unknown to the page is gone after the next download, with nothing to show for it. `cmd_pin` rewrites both pages, and says to reload an open tab, which it cannot do itself. | `test_the_sheet_on_disk_knows_of_it_at_once`, `test_a_pin_on_no_card_is_in_the_download_all_the_same` (`tests/test_pins.py`) |
 | Apply `--limit` per account instead of splitting it | `trial -n 100` would sample 200 across two accounts, and the projection multiplies a per-item cost by the whole workload — so the estimate is wrong with nothing on screen to say so. | `TestSplittingASample` (`tests/test_sources.py`) |
 
 One more, without a test because it is a shape rather than a behaviour: EXIF orientation
@@ -126,9 +129,9 @@ coordinates; decoding elsewhere without the same rule silently crops the wrong r
 | `analyze.py` | MediaPipe FaceLandmarker, one per worker process. Effort presets, retry ladder, ensembling, core detection. |
 | `metrics.py` | Pure numpy: pose, gaze, blink, sharpness, exposure — and `RULES`, the single definition of the hard filters. |
 | `align.py` | The similarity transform. Maths is pure numpy; opencv is imported lazily, only for the warp. |
-| `select.py` | Apply the filters, score the survivors, bucket them by cadence. `birthday-months` buckets on age, borrowing `annotate.months_between` rather than restating the day-of-month rule. |
+| `select.py` | Apply the filters, score the survivors, bucket them by cadence, pinned photos first. `birthday-months` buckets on age, borrowing `annotate.months_between` rather than restating the day-of-month rule. |
 | `find.py` | `grow-up find`: how far one photo got, why no further, and where it can be seen. Reads the manifest and decides nothing itself. |
-| `review.py` | The static HTML pages. No CDN — they open over `file://`. The rejects page is a threshold tuner driven by the serialized `RULES`. The contact sheet's compare can spread over extra monitors through `contact-sheet-screen.html`, a page that only draws what the sheet sends it. |
+| `review.py` | The static HTML pages, and `Choices`: what `rejects.json` holds, rejections and pins. No CDN — they open over `file://`. The rejects page is a threshold tuner driven by the serialized `RULES`. The contact sheet's compare can spread over extra monitors through `contact-sheet-screen.html`, a page that only draws what the sheet sends it. |
 | `annotate.py` | The date/age footer. Age arithmetic, date tokens and the five language tables are plain Python; Pillow is imported lazily, only to draw. |
 | `encode.py` | The ffmpeg invocation, and the transition maths. Hold rate and playback rate are separate; the filter strings are pure arithmetic so they stay testable with no ffmpeg. |
 | `morph.py` | face-morph's in-between frames: landmark the aligned frames, warp both photographs onto the in-between mesh, dissolve. The interpolation, affines and sampling map are pure numpy; opencv does the Delaunay, the rasterising and one `remap` per photograph. Also `neutral_background`'s cut-out: MediaPipe's selfie segmenter, in a spawned process of its own, and the composite onto a plain field. |
@@ -147,7 +150,7 @@ pip install pillow                   # unlocks the footer-drawing tests
 # node that can require('playwright')  # unlocks the multi-screen browser test
 ```
 
-With none of them, 182 tests skip and the rest still assert everything that matters.
+With none of them, 201 tests skip and the rest still assert everything that matters.
 
 **You cannot verify anything on the owner's library.** There is no Immich instance and
 no credentials will be shared, so no change to landmarking, framing or filtering has
@@ -227,6 +230,12 @@ Hand these to the human running a real library:
     your output size. A photo the run names as keeping its own background should be
     one where the face is hard to see. Anyone else in a photo stays in it. It has run
     on the same two portraits, never on a library.
+12. Pin a photo on the contact sheet that is not its month's pick, download
+    `rejects.json`, run `grow-up select && grow-up align`, reload. It leads its month,
+    marked `pinned`, and no other month changed. Then `grow-up pin` a photo that
+    `rejects.html` shows as `head_turned`, run the same again: it leads its month too.
+    Unpin both on the sheet: each card shows what the next `select` then picks, or
+    `N more after re-run`. It has run on made-up libraries and in Chromium only.
 
 ## Releasing
 

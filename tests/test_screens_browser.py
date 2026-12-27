@@ -27,25 +27,46 @@ def _have_playwright() -> bool:
     return probe.returncode == 0
 
 
-pytestmark = pytest.mark.skipif(not _have_playwright(),
-                                reason="needs node with playwright")
+needs_browser = pytest.mark.skipif(not _have_playwright(),
+                                   reason="needs node with playwright")
+pytestmark = needs_browser
+
+
+def in_chromium(tmp_path, page, steps: str):
+    """What `steps` returns, run as the body of an async function in node with
+    `page` and its `ctx` open on the given file. Skips if Chromium will not start,
+    and fails on any error the page itself raised."""
+    script = tmp_path / "browser.js"
+    script.write_text(
+        "const { chromium } = require('playwright');\n"
+        "(async () => {\n"
+        "  let browser;\n"
+        "  try { browser = await chromium.launch(); }\n"
+        "  catch (e) { console.log(JSON.stringify({skip: String(e).split('\\n')[0]})); return; }\n"
+        "  const ctx = await browser.newContext();\n"
+        "  const page = await ctx.newPage();\n"
+        "  page.setDefaultTimeout(10000);\n"
+        "  const errors = [];\n"
+        "  ctx.on('page', p => p.on('pageerror', e => errors.push(String(e))));\n"
+        "  page.on('pageerror', e => errors.push(String(e)));\n"
+        "  await page.goto(process.argv[2]);\n"
+        f"  const result = await (async () => {{ {steps} }})();\n"
+        "  console.log(JSON.stringify({result, errors}));\n"
+        "  await browser.close();\n"
+        "})().catch(e => { console.error(e); process.exit(1); });\n", encoding="utf-8")
+    done = subprocess.run(["node", str(script), page.as_uri()],
+                          capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
+    outcome = json.loads(done.stdout)
+    if "skip" in outcome:
+        pytest.skip(f"chromium would not start: {outcome['skip']}")
+    assert outcome["errors"] == []
+    return outcome["result"]
 
 # Three screens, a comparison spread over them, a key pressed in the third
 # window, a reload, and a second comparison. Waits are on conditions rather
 # than on time, so a slow machine is slower rather than wrong.
-SCRIPT = r"""
-const { chromium } = require('playwright');
-(async () => {
-  let browser;
-  try { browser = await chromium.launch(); }
-  catch (e) { console.log(JSON.stringify({skip: String(e).split('\n')[0]})); return; }
-  const ctx = await browser.newContext();
-  const page = await ctx.newPage();
-  const errors = [];
-  ctx.on('page', p => p.on('pageerror', e => errors.push(String(e))));
-  page.on('pageerror', e => errors.push(String(e)));
-  await page.goto(process.argv[2]);
-
+STEPS = r"""
   async function until(test) {
     for (let i = 0; i < 100; i++) { if (await test()) { return; } await page.waitForTimeout(50); }
     throw new Error('timed out: ' + test);
@@ -79,9 +100,7 @@ const { chromium } = require('playwright');
   await until(async () => (await numbers(three)).length === 4);
   const reloaded = {windows: ctx.pages().length, three: await numbers(three)};
 
-  console.log(JSON.stringify({first, chosen, reloaded, errors}));
-  await browser.close();
-})();
+  return {first, chosen, reloaded};
 """
 
 
@@ -104,18 +123,10 @@ def sheet(tmp_path):
 
 
 def test_three_screens_survive_a_reload(sheet, tmp_path):
-    script = tmp_path / "screens.js"
-    script.write_text(SCRIPT, encoding="utf-8")
-    result = subprocess.run(["node", str(script), sheet.as_uri()],
-                            capture_output=True, text=True, timeout=120)
-    assert result.returncode == 0, result.stderr
-    outcome = json.loads(result.stdout)
-    if "skip" in outcome:
-        pytest.skip(f"chromium would not start: {outcome['skip']}")
+    outcome = in_chromium(tmp_path, sheet, STEPS)
 
     assert outcome["first"] == {"sheet": [1, 2, 3, 4], "two": [5, 6, 7, 8],
                                 "three": [9, 10, 11, 12]}
     assert outcome["chosen"] == 9, "a key in the third window chose runner-up 9"
     assert outcome["reloaded"] == {"windows": 3, "three": [9, 10, 11, 12]}, (
         "the reloaded sheet took its windows back rather than opening new ones")
-    assert outcome["errors"] == []

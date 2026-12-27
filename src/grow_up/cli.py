@@ -357,8 +357,8 @@ def cmd_analyze(args: argparse.Namespace) -> None:
     cmd_select(args)
 
 
-def _manual_rejects(cfg: config.Config) -> set[str]:
-    """What the contact sheet dropped by hand, if the config says where to look.
+def _choices(cfg: config.Config) -> review.Choices:
+    """What was rejected and pinned by hand, if the config says where to look.
 
     A config without `paths.out` never needed one before `select` started
     reading this file, and must not begin failing there now.
@@ -366,8 +366,8 @@ def _manual_rejects(cfg: config.Config) -> set[str]:
     try:
         out_dir = cfg.path("out")
     except KeyError:
-        return set()
-    return review.load_manual_rejects(out_dir / "rejects.json")
+        return review.Choices()
+    return review.load_choices(out_dir / "rejects.json")
 
 
 def _select_frames(cfg: config.Config, conn, cadence: str | None = None) -> tuple[int, int, int]:
@@ -383,23 +383,32 @@ def _select_frames(cfg: config.Config, conn, cadence: str | None = None) -> tupl
     # rather than a footnote under a line of progress.
     _check_cadence(cfg, conn, cadence)
 
-    manual = _manual_rejects(cfg)
+    choices = _choices(cfg)
     kept, scored = select.apply_filters(conn, cfg.section("filter"), cfg.section("score"),
-                                        manual)
+                                        choices.rejected)
     log(f"  select: {kept}/{scored} pass the hard filters")
-    if manual:
-        log(f"  select: {len(manual)} rejected by hand in rejects.json; "
+    if choices.rejected:
+        log(f"  select: {len(choices.rejected)} rejected by hand in rejects.json; "
             "buckets fall through to the next best")
+    if choices.pinned:
+        log(f"  select: {len(choices.pinned)} pinned in rejects.json; they come first in "
+            "their buckets, whatever the filters and the scores say")
 
     cadence = _cadence(cfg, cadence)
     per_bucket, alternates = _depth(cfg)
-    frames = select.select_frames(conn, cadence, per_bucket, alternates)
+    frames = select.select_frames(conn, cadence, per_bucket, alternates, choices.pinned)
     log(f"  select: {frames} frames (cadence={cadence}, {per_bucket} per bucket)")
     if alternates:
         spare = conn.execute(
             "SELECT count(*) FROM selection WHERE alternate = 1").fetchone()[0]
         log(f"  select: {spare} runner-ups warped alongside them, so the contact "
             "sheet can show what a rejection would promote")
+    left_out = select.pins_left_out(conn, choices.pinned)
+    if left_out:
+        names = ", ".join(find.describe(conn, asset_id) for asset_id in left_out[:8])
+        log(f"  ! select: {len(left_out)} pinned photo(s) are not in the video: {names}"
+            + (" and more" if len(left_out) > 8 else ""))
+        log("    `grow-up find` says why, given a file name.")
     pipeline.report_rejects(conn, log)
     return kept, scored, frames
 
@@ -450,11 +459,13 @@ def cmd_align(args: argparse.Namespace) -> None:
 
 def _write_pages(cfg: config.Config, conn, out_dir: Path) -> tuple[int, int]:
     """Both review pages, always together. Returns (accepted, reject samples)."""
-    manual = _manual_rejects(cfg)
+    choices = _choices(cfg)
     return (
-        review.write_contact_sheet(conn, out_dir / "contact-sheet.html", manual),
+        review.write_contact_sheet(conn, out_dir / "contact-sheet.html",
+                                   choices.rejected, choices.pinned),
         review.write_rejects_gallery(conn, out_dir / "rejects.html",
-                                     limits=cfg.section("filter"), manual=manual),
+                                     limits=cfg.section("filter"),
+                                     manual=choices.rejected, pinned=choices.pinned),
     )
 
 
@@ -807,11 +818,47 @@ def cmd_status(args: argparse.Namespace) -> None:
 def cmd_find(args: argparse.Namespace) -> None:
     cfg, conn = _open(args)
     per_bucket, alternates = _depth(cfg)
-    settings = find.Settings(cfg.section("filter"), _manual_rejects(cfg),
+    settings = find.Settings(cfg.section("filter"), _choices(cfg),
                              _cadence(cfg, args.cadence), per_bucket, alternates)
     for line in find.report(conn, args.photo, settings,
                             name_accounts=len(_sources(cfg)) > 1):
         log(line)
+
+
+def cmd_pin(args: argparse.Namespace) -> None:
+    """Pin a photo from here, for one the contact sheet has no card to pin.
+
+    The sheet holds a few photos of each bucket, all of which passed the
+    filters. The ones worth pinning are as often the others: a photo a filter
+    turned down, or one that never scored high enough to be prepared.
+    """
+    cfg, conn = _open(args)
+    found = find.matching(conn, args.photo)
+    if not found:
+        raise SystemExit(f"no indexed photo matches {args.photo!r}; "
+                         "`grow-up find` with the same words says what to try")
+    if len(found) > 1:
+        listed = "\n".join(f"  {a['id']}  {find.describe(conn, a['id'])}"
+                           for a in found[:find.MAX_SHOWN])
+        raise SystemExit(f"{len(found)} photos match {args.photo!r}; name one by its id:\n"
+                         f"{listed}")
+
+    out_dir = cfg.path("out")
+    path = out_dir / "rejects.json"
+    asset_id, name = found[0]["id"], find.describe(conn, found[0]["id"])
+    choices = review.load_choices(path)
+    if args.remove and asset_id not in choices.pinned:
+        log(f"{name} is not pinned")
+        return
+    review.save_choices(path, choices.without_pin(asset_id) if args.remove
+                        else choices.with_pin(asset_id))
+    # The sheet's download replaces the whole file, so the page has to know of
+    # this pin before anybody downloads from it again.
+    _write_pages(cfg, conn, out_dir)
+    log(f"{'unpinned' if args.remove else 'pinned'} {name} in {path}")
+    log("Apply it with `grow-up select && grow-up align && grow-up encode`.")
+    log("If the contact sheet is open in a browser, reload it before you download "
+        "from it again, or that download undoes this.")
 
 
 def cmd_run(args: argparse.Namespace) -> None:
@@ -966,6 +1013,9 @@ def build_parser() -> argparse.ArgumentParser:
                                  "or a date (2024-05-17)")
     p.add_argument("--cadence", default=None, choices=list(select.CADENCES),
                    help="if you pass one to select or run")
+    p = add("pin", cmd_pin, "keep one photo first in its bucket, whatever it scores")
+    p.add_argument("photo", help="named as for `find`; it has to match one photo")
+    p.add_argument("--remove", action="store_true", help="unpin it")
     return parser
 
 

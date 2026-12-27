@@ -17,6 +17,8 @@ import json
 import math
 import os
 import sqlite3
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from .metrics import RULES, FaceMetrics, hard_reject
@@ -40,10 +42,12 @@ _METRIC_FIELDS = sorted({field for rule in RULES for field in rule.fields} | {"d
 _CSS = """
 :root { color-scheme: light dark; --bg:#faf9f7; --fg:#1a1a1a; --muted:#6b6b6b;
         --card:#fff; --line:#e2e0dc; --bad:#c0392b; --good:#1e8449; --wait:#b7791f;
+        --pin:#2563c9;
         --tile:340px; }
 @media (prefers-color-scheme: dark) {
   :root { --bg:#16161a; --fg:#ececec; --muted:#9a9a9a; --card:#212127;
-          --line:#33333b; --bad:#ff7a6b; --good:#5fd08a; --wait:#f0b429; }
+          --line:#33333b; --bad:#ff7a6b; --good:#5fd08a; --wait:#f0b429;
+          --pin:#7fb0ff; }
 }
 * { box-sizing: border-box; }
 body { margin:0; padding:24px; background:var(--bg); color:var(--fg);
@@ -69,10 +73,18 @@ figure img { display:block; width:100%; height:auto; cursor:zoom-in; }
 figcaption { padding:7px 9px; font-size:12px; color:var(--muted);
              display:flex; justify-content:space-between; align-items:center; gap:6px; }
 figcaption button { padding:3px 9px; font-size:11px; border-radius:5px; }
+/* A card's three buttons get a row of their own. Beside the date and the rank
+   they do not fit the smallest tile, which is the size the sheet opens at. */
+figure[data-bucket] figcaption { flex-wrap:wrap; }
+figure[data-bucket] figcaption::after { content:""; flex-basis:100%; order:1; }
+figure[data-bucket] figcaption button { order:2; flex:1; }
 figure.rejected { outline:2px solid var(--bad); }
 figure.rejected img { opacity:.35; }
 figure.rejected::after { content:"rejected"; position:absolute; top:8px; left:8px;
   background:var(--bad); color:#fff; font-size:10px; padding:2px 6px; border-radius:4px; }
+figure.pinned { outline:2px solid var(--pin); }
+figure.pinned::after { content:"pinned"; position:absolute; top:8px; left:8px;
+  background:var(--pin); color:#fff; font-size:10px; padding:2px 6px; border-radius:4px; }
 textarea { width:100%; height:110px; font-family:ui-monospace,monospace; font-size:12px;
            margin-top:14px; background:var(--card); color:var(--fg);
            border:1px solid var(--line); border-radius:8px; padding:10px; }
@@ -127,6 +139,8 @@ figure.removed::after { content:"would be dropped"; position:absolute; top:8px; 
    twelve runner-ups in two columns would make every card six rows taller to
    show photos that compare draws properly anyway. */
 .alts .more { grid-column:1/-1; padding:3px 0; font-size:11px; border-radius:5px; }
+/* A pin that does not lead its bucket: a later one does. */
+.alt.pinned { border-color:var(--pin); }
 figure .rank { font-variant-numeric:tabular-nums; }
 figure.exhausted { outline:2px solid var(--bad); }
 figure.exhausted img { opacity:.35; }
@@ -201,7 +215,14 @@ figure.waiting::after { content:"more to see"; position:absolute; top:8px; left:
    instead of pushing the grid taller than the viewport. */
 #compare .pane { flex:1; min-height:0; display:grid; gap:12px;
                  grid-template-columns:repeat(2,1fr); grid-auto-rows:1fr; }
-#compare .choice { padding:0; min-height:0; display:flex; flex-direction:column;
+/* The pin sits on the photo but beside its button, not inside it: a button
+   within a button is not something every browser delivers clicks to. */
+#compare .slot { position:relative; min-width:0; min-height:0; display:flex; }
+#compare .slot .pin { position:absolute; top:10px; right:10px; padding:4px 12px;
+                      background:#000a; color:#f0f0f0; border-color:#ffffff66; }
+#compare .slot .pin:hover { border-color:#fff; }
+#compare .slot .pin.on { background:var(--pin); color:#fff; }
+#compare .choice { flex:1; min-width:0; padding:0; min-height:0; display:flex; flex-direction:column;
                    gap:6px; background:none; cursor:pointer; border-radius:8px;
                    border:2px solid #ffffff22; overflow:hidden; color:#f0f0f0;
                    font:inherit; }
@@ -250,7 +271,16 @@ function drawScreen(box, text, hint, cells) {
     cap.textContent = c.label;
     cell.appendChild(img);
     cell.appendChild(cap);
-    pane.appendChild(cell);
+    const pin = document.createElement('button');
+    pin.type = 'button';
+    pin.className = c.pinned ? 'pin on' : 'pin';
+    pin.dataset.pin = c.id;
+    pin.textContent = c.pinned ? 'unpin' : 'pin';
+    const slot = document.createElement('div');
+    slot.className = 'slot';
+    slot.appendChild(cell);
+    slot.appendChild(pin);
+    pane.appendChild(slot);
   });
   box.appendChild(pane);
 }
@@ -297,7 +327,11 @@ window.addEventListener('message', ev => {
 
 document.addEventListener('click', ev => {
   const choice = ev.target.closest && ev.target.closest('[data-choose]');
-  if (choice) {
+  const pin = ev.target.closest && ev.target.closest('[data-pin]');
+  if (pin) {
+    send('pin', {id: pin.dataset.pin});
+    if (window.opener) { window.opener.focus(); }
+  } else if (choice) {
     send('choose', {id: choice.dataset.choose});
     // The choice ends the decision and the sheet is where the next one starts.
     // Browsers may decline to move focus; then it is one click.
@@ -318,6 +352,11 @@ _JS = _DRAW_JS + """
 // file -- would silently un-reject everything decided before it.
 const seed = document.getElementById('rejected-seed');
 const rejected = new Set(seed ? JSON.parse(seed.textContent) : []);
+// Kept first in their buckets by hand, oldest pin first. Seeded for the same
+// reason. No photo is ever in both sets: a pin takes a rejection back, and a
+// rejection takes the pin off.
+const pinSeed = document.getElementById('pinned-seed');
+const pinned = new Set(pinSeed ? JSON.parse(pinSeed.textContent) : []);
 const viewer = document.getElementById('viewer');
 const viewerImg = document.getElementById('viewer-img');
 const viewerMeta = document.getElementById('viewer-meta');
@@ -333,14 +372,32 @@ let current = -1;
 
 function allFigures() { return [...document.querySelectorAll('figure[data-id]')]; }
 
-function toggleId(id) {
-  if (rejected.has(id)) { rejected.delete(id); } else { rejected.add(id); }
+function changed() {
   syncRejected();
   if (current >= 0) { paintViewer(); }
   render();
 }
 
+function toggleId(id) {
+  if (rejected.has(id)) { rejected.delete(id); }
+  else { rejected.add(id); pinned.delete(id); }
+  changed();
+}
+
 function toggle(fig) { toggleId(fig.dataset.id); }
+
+// Taken out first, so that pinning again makes it the latest pin: a set keeps
+// the order things went in, and that order is what decides between two pins.
+function setPin(id) {
+  rejected.delete(id);
+  pinned.delete(id);
+  pinned.add(id);
+}
+
+function togglePin(id) {
+  if (pinned.has(id)) { pinned.delete(id); } else { setPin(id); }
+  changed();
+}
 
 // Each bucket's candidates, best first. Rejecting the current pick shows the
 // next one immediately, so the grid always reflects the video the pipeline would
@@ -351,6 +408,29 @@ const byBucket = new Map(BUCKETS.map(b => [b.bucket, b.candidates]));
 // Photos in each bucket that passed the filters but are not on this page; null
 // when the selection predates `select` counting them.
 const unseen = new Map(BUCKETS.map(b => [b.bucket, b.more]));
+
+// The candidates that `select` would rank ahead of this one without any pins.
+function aheadOf(candidates, one) {
+  return candidates.filter(c => c.unpinned !== null && c.unpinned < one.unpinned);
+}
+
+// Whether this photo can lead its bucket without a pin, once those ahead of it
+// are rejected. Not if the filters reject it, and not if there are more ahead of
+// it than this page holds: a pin can bring up a photo from far down its bucket,
+// and with the pin off it goes back there, behind photos nobody has seen.
+function standsAlone(candidates, one) {
+  return one.unpinned !== null && aheadOf(candidates, one).length === one.unpinned;
+}
+
+// The photo `select` would put first in a bucket, given what is rejected and
+// pinned on this page, or null when it is none of these.
+function leaderOf(candidates) {
+  const pins = [...pinned].map(id => candidates.find(c => c.id === id)).filter(Boolean);
+  if (pins.length) { return pins[pins.length - 1]; }
+  const best = candidates.filter(c => c.unpinned !== null && !rejected.has(c.id))
+    .sort((a, b) => a.unpinned - b.unpinned)[0];
+  return best && standsAlone(candidates, best) ? best : null;
+}
 
 // What a bucket's card shows. The page holds the pick and its runner-ups;
 // `select` holds the whole bucket and gives it to the best photo with no
@@ -363,15 +443,18 @@ function bucketState(bucket) {
   const more = unseen.get(bucket);
   // Not `more >= 0`: null passes that in JavaScript.
   const known = typeof more === 'number';
-  const index = candidates.findIndex(c => !rejected.has(c.id));
-  const pick = index < 0 ? candidates[0] : candidates[index];
-  const out = index < 0;
+  const leader = leaderOf(candidates);
+  const pick = leader || candidates[0];
+  const index = candidates.indexOf(leader);
+  const out = !leader;
+  const pin = !out && pinned.has(leader.id);
   return {
     bucket: bucket, pick: pick, index: index, more: more,
     empty: out && known && more === 0,
     waiting: out && known && more > 0,
     unknown: out && !known,
-    label: index > 0 ? 'promoted #' + (index + 1)
+    label: pin ? 'pinned'
+      : index > 0 ? 'promoted #' + (index + 1)
       : !out ? '#' + pick.seq
       : !known ? 'all rejected'
       : more === 0 ? 'bucket empty'
@@ -427,6 +510,7 @@ function promoteBuckets() {
     fig.querySelectorAll('.alt').forEach(alt => {
       alt.classList.toggle('gone', rejected.has(alt.dataset.alt));
       alt.classList.toggle('now', alt.dataset.alt === pick.id);
+      alt.classList.toggle('pinned', pinned.has(alt.dataset.alt));
     });
   });
 
@@ -450,6 +534,9 @@ function syncRejected() {
     // first, and relabelling "the first button" turned it into a second reject.
     const btn = fig.querySelector('figcaption button.reject');
     if (btn) { btn.textContent = rejected.has(fig.dataset.id) ? 'keep' : 'reject'; }
+    fig.classList.toggle('pinned', pinned.has(fig.dataset.id));
+    const pin = fig.querySelector('figcaption button.pin');
+    if (pin) { pin.textContent = pinned.has(fig.dataset.id) ? 'unpin' : 'pin'; }
   });
 }
 
@@ -461,10 +548,11 @@ function paintViewer() {
   viewerMeta.innerHTML = '';
   const label = document.createElement('span');
   label.textContent = (fig.dataset.label || '') + '  ' + (current + 1) + ' / ' +
-    order.length + (rejected.has(fig.dataset.id) ? '  — rejected' : '');
+    order.length + (rejected.has(fig.dataset.id) ? '  — rejected'
+      : pinned.has(fig.dataset.id) ? '  — pinned' : '');
   const hint = document.createElement('span');
   hint.innerHTML = '<kbd>&larr;</kbd> <kbd>&rarr;</kbd> step &nbsp; ' +
-    (curating ? '<kbd>r</kbd> reject &nbsp; ' : '') +
+    (curating ? '<kbd>r</kbd> reject &nbsp; <kbd>p</kbd> pin &nbsp; ' : '') +
     (curating && candidatesFor(fig.dataset.bucket).length > 1
       ? '<kbd>c</kbd> compare &nbsp; ' : '') +
     '<kbd>esc</kbd> close';
@@ -496,19 +584,31 @@ function candidatesFor(bucket) { return byBucket.get(bucket) || []; }
 
 // Choosing a runner-up means dropping everything ranked ahead of it. That is
 // exactly what `select` will do on the next run -- it takes the best candidate
-// with no reject reason -- so the page must say the same thing rather than
-// inventing a "chosen" state the pipeline has no column for.
+// with no reject reason. It is the softer of the two ways to have a photo: a
+// better one taken later still takes the bucket, which a pin does not allow.
 function chooseCandidate(bucket, id) {
   const candidates = candidatesFor(bucket);
-  const target = candidates.findIndex(c => c.id === id);
-  if (target < 0) { return; }
+  const target = candidates.find(c => c.id === id);
+  if (!target) { return; }
+  // No rejection gets a photo past a pin, short of rejecting the pinned one --
+  // the last photo anybody means to drop. So here a choice is a pin, the latest
+  // one, and taking it off gives the bucket back to the pin before it. The same
+  // where rejecting all it can see would still not bring this photo up.
+  if (candidates.some(c => pinned.has(c.id)) || !standsAlone(candidates, target)) {
+    setPin(id);
+    syncRejected();
+    render();
+    paintCompare();
+    return;
+  }
   // The bucket ends up with exactly the photos ahead of the choice rejected:
   // choosing runner-up n rejects n, however many picks came before it. Only
   // adding left an earlier pick's rejections behind, so choosing #3 and then
   // #1 kept #2 rejected too. Clearing everything from the choice on is also
   // how picking a photo that was itself rejected takes it back.
-  candidates.forEach((c, i) => {
-    if (i < target) { rejected.add(c.id); } else { rejected.delete(c.id); }
+  const ahead = aheadOf(candidates, target);
+  candidates.forEach(c => {
+    if (ahead.includes(c)) { rejected.add(c.id); } else { rejected.delete(c.id); }
   });
   syncRejected();
   render();
@@ -547,6 +647,7 @@ function cellsFor(spares, slice, pick) {
   return spares.slice(slice[0], slice[1]).map((spare, i) => ({
     id: spare.id, src: spare.src, label: (slice[0] + i + 1) + '.  ' + spare.date,
     gone: rejected.has(spare.id), now: Boolean(pick) && spare.id === pick.id,
+    pinned: pinned.has(spare.id),
   }));
 }
 
@@ -732,7 +833,9 @@ function onScreenMessage(ev) {
   }
   if (comparing === null) { return; }
   const spares = candidatesFor(comparing).slice(1);
-  if (msg.kind === 'choose' && spares.some(s => s.id === msg.id)) { choose(msg.id); }
+  const shown = spares.some(s => s.id === msg.id);
+  if (msg.kind === 'choose' && shown) { choose(msg.id); }
+  else if (msg.kind === 'pin' && shown) { pinCompared(msg.id); }
   else if (msg.kind === 'key') { compareKey({key: String(msg.key)}); }
   else if (msg.kind === 'close') { closeCompare(); }
 }
@@ -750,7 +853,16 @@ function choose(id) {
   closeViewer();
 }
 
+// Pinning settles the bucket as a choice does. Taking a pin off opens the
+// question again, so that stays in the comparison.
+function pinCompared(id) {
+  togglePin(id);
+  if (pinned.has(id)) { closeCompare(); closeViewer(); } else { paintCompare(); }
+}
+
 document.addEventListener('click', ev => {
+  const pin = ev.target.closest && ev.target.closest('[data-pin]');
+  if (pin && comparing !== null) { pinCompared(pin.dataset.pin); return; }
   const choice = ev.target.closest && ev.target.closest('[data-choose]');
   if (choice && comparing !== null) { choose(choice.dataset.choose); return; }
 
@@ -764,6 +876,11 @@ document.addEventListener('click', ev => {
   if (ev.target.classList && ev.target.classList.contains('compare-open')) {
     ev.stopPropagation();
     openCompare(fig.dataset.bucket);
+    return;
+  }
+  if (ev.target.classList && ev.target.classList.contains('pin')) {
+    ev.stopPropagation();
+    togglePin(fig.dataset.id);
     return;
   }
   if (ev.target.tagName === 'BUTTON') { ev.stopPropagation(); toggle(fig); return; }
@@ -794,6 +911,7 @@ document.addEventListener('keydown', ev => {
     if (fig) { openCompare(fig.dataset.bucket); }
   }
   else if (ev.key === 'r' || ev.key === 'R') { toggle(order[current]); }
+  else if (ev.key === 'p' || ev.key === 'P') { togglePin(order[current].dataset.id); }
 });
 
 document.querySelectorAll('[data-tile]').forEach(btn => {
@@ -809,10 +927,14 @@ screenButtons.forEach(btn => {
 });
 pressScreens();
 
-function payload() { return JSON.stringify({rejected: [...rejected]}, null, 2); }
+function payload() {
+  return JSON.stringify({rejected: [...rejected], pinned: [...pinned]}, null, 2);
+}
 function render() {
   const counter = document.getElementById('n');
   if (counter) { counter.textContent = rejected.size; }
+  const pins = document.getElementById('pins');
+  if (pins) { pins.textContent = pinned.size; }
   const out = document.getElementById('out');
   if (out) { out.value = payload(); }
 }
@@ -1219,29 +1341,38 @@ def _bucket_card(bucket: str, candidates: list[dict]) -> str:
         f'<figcaption><span class="when">{html.escape(top["date"])}</span>'
         + ('<button type="button" class="compare-open">compare</button>'
            if spares else "")
-        + f'<button type="button" class="reject">reject</button>'
+        + '<button type="button" class="pin">pin</button>'
+        '<button type="button" class="reject">reject</button>'
         f'<span class="rank"></span></figcaption>'
         f"{tray}</figure>"
     )
 
 
 def write_contact_sheet(conn: sqlite3.Connection, out_path: Path,
-                        manual: frozenset[str] | set[str] = frozenset()) -> int:
+                        manual: frozenset[str] | set[str] = frozenset(),
+                        pinned: Sequence[str] = ()) -> int:
     """Accepted frames in date order, click to toggle rejection.
 
-    Anything already in rejects.json is seeded into the page and shown in its own
-    strip below. Without that, `select` dropping those photos would leave them
-    with no card, and the next download -- which replaces the whole file -- would
-    quietly un-reject every one of them.
+    Anything already in rejects.json is seeded into the page, and what was
+    rejected is shown in its own strip below. Without that, `select` dropping
+    those photos would leave them with no card, and the next download -- which
+    replaces the whole file -- would quietly un-reject every one of them. The
+    pins are seeded whole for the same reason, on a card or not.
     """
     out_path.parent.mkdir(parents=True, exist_ok=True)
     base = out_path.parent
     rows = conn.execute(
         "SELECT f.asset_id, f.path, f.seq, a.local_datetime, s.bucket, s.rank,"
-        "       s.alternate, s.bucket_size"
+        "       s.alternate, s.bucket_size,"
+        # By score alone, for the page to fall back to when a pin is taken off.
+        # Without pins the two ranks are one, which also covers a selection from
+        # before pins existed; a photo the filters reject has only its pin.
+        "       CASE WHEN m.reject_reason IS NULL"
+        "            THEN coalesce(s.unpinned_rank, s.rank) END AS unpinned_rank"
         "  FROM frames f"
         "  JOIN assets a ON a.id = f.asset_id"
         "  JOIN selection s ON s.asset_id = f.asset_id"
+        "  LEFT JOIN metrics m ON m.asset_id = f.asset_id"
         " ORDER BY f.seq ASC"
     ).fetchall()
 
@@ -1262,6 +1393,7 @@ def write_contact_sheet(conn: sqlite3.Connection, out_path: Path,
             "date": (row["local_datetime"] or "")[:10],
             "seq": row["seq"],
             "rank": row["rank"],
+            "unpinned": row["unpinned_rank"],
         })
     order.sort(key=lambda b: buckets[b][0]["seq"])
 
@@ -1295,6 +1427,8 @@ def write_contact_sheet(conn: sqlite3.Connection, out_path: Path,
     listing = [{"bucket": b, "candidates": buckets[b], "more": more(b)} for b in order]
     seed = (f'<script type="application/json" id="rejected-seed">'
             f'{json.dumps(sorted(manual))}</script>\n'
+            f'<script type="application/json" id="pinned-seed">'
+            f'{json.dumps(list(pinned))}</script>\n'
             f'<script type="application/json" id="buckets">'
             f'{json.dumps(listing)}</script>\n')
     aside = ""
@@ -1323,8 +1457,8 @@ def write_contact_sheet(conn: sqlite3.Connection, out_path: Path,
         seed +
         '<div class="bar">'
         '<button id="save">Download rejects.json</button>'
-        '<button id="clear">Clear</button>'
-        '<span class="count"><b id="n">0</b> rejected</span>'
+        '<button id="clear">Clear rejections</button>'
+        '<span class="count"><b id="n">0</b> rejected, <b id="pins">0</b> pinned</span>'
         '<span class="spacer"></span>'
         f"{screen_controls}"
         f'{_size_controls("S")}'
@@ -1338,10 +1472,11 @@ def write_contact_sheet(conn: sqlite3.Connection, out_path: Path,
     lede = (
         "Click a frame to open it full size; the arrow keys step through the sequence "
         "without moving the image, which is how alignment jitter becomes visible. Press r "
-        "(or the reject button) to drop a frame, then download rejects.json into this "
+        "(or the reject button) to drop a frame, or p (or pin) to keep it first in its "
+        "bucket whatever else turns up. Then download rejects.json into this "
         "directory, re-run `grow-up select && grow-up align && grow-up encode` and reload "
-        "this page -- the bucket falls through to its next best photo rather than "
-        "disappearing. This catches what landmarks cannot: sunglasses, a hand over the "
+        "this page -- a rejected frame's bucket falls through to its next best photo "
+        "rather than disappearing. Rejecting catches what landmarks cannot: sunglasses, a hand over the "
         "face, or someone else mistagged as the subject."
     )
     out_path.write_text(_page("grow-up — accepted frames", lede, body, _JS, tile="S"),
@@ -1396,7 +1531,8 @@ def _collect(conn: sqlite3.Connection, out_dir: Path) -> list[dict]:
 def write_rejects_gallery(conn: sqlite3.Connection, out_path: Path,
                           limit_per_reason: int = MAX_REJECT_SAMPLES,
                           limits: dict | None = None,
-                          manual: frozenset[str] | set[str] = frozenset()) -> int:
+                          manual: frozenset[str] | set[str] = frozenset(),
+                          pinned: Sequence[str] = ()) -> int:
     """Threshold tuner: sliders over the live filter, with a before/after diff.
 
     A static list of rejects shows what was dropped but not what a different
@@ -1406,11 +1542,13 @@ def write_rejects_gallery(conn: sqlite3.Connection, out_path: Path,
 
     Hand-rejected photos are left out entirely. The sliders are about thresholds,
     and offering to add back a photo you deliberately dropped would be noise --
-    worse, it would read as the tuner disagreeing with the pipeline.
+    worse, it would read as the tuner disagreeing with the pipeline. Pinned
+    photos are left out for the same reason: no slider can add or drop them.
     """
     out_path.parent.mkdir(parents=True, exist_ok=True)
     limits = dict(limits or {})
-    assets = [a for a in _collect(conn, out_path.parent) if a["id"] not in manual]
+    decided = {*manual, *pinned}
+    assets = [a for a in _collect(conn, out_path.parent) if a["id"] not in decided]
 
     # Server-render the initial grouping so the page is meaningful before any
     # interaction, and identical to what the pipeline just did.
@@ -1523,11 +1661,51 @@ def write_rejects_gallery(conn: sqlite3.Connection, out_path: Path,
     return total
 
 
-def load_manual_rejects(path: Path) -> set[str]:
-    """Read rejects.json produced by the contact sheet. Absent file means none."""
+@dataclass(frozen=True)
+class Choices:
+    """What somebody decided by hand, photo by photo: the contents of rejects.json.
+
+    One file for both, though its name fits only the first. The sheet saves by
+    downloading, and two downloads to put in place would sooner or later be one.
+    """
+
+    rejected: frozenset[str] = frozenset()
+    pinned: tuple[str, ...] = ()       # oldest first: a later pin leads its bucket
+
+    def with_pin(self, asset_id: str) -> Choices:
+        """Pinned last, and so first in its bucket. A pin takes a rejection back."""
+        return Choices(self.rejected - {asset_id},
+                       (*self.without_pin(asset_id).pinned, asset_id))
+
+    def without_pin(self, asset_id: str) -> Choices:
+        return Choices(self.rejected, tuple(p for p in self.pinned if p != asset_id))
+
+
+def load_choices(path: Path) -> Choices:
+    """Read rejects.json. Absent file means nothing was decided."""
     if not path.exists():
-        return set()
+        return Choices()
     data = json.loads(path.read_text(encoding="utf-8"))
-    if isinstance(data, dict):
-        data = data.get("rejected", [])
-    return {str(x) for x in data}
+    if not isinstance(data, dict):
+        data = {"rejected": data}
+    rejected = frozenset(str(x) for x in data.get("rejected", []))
+    # Neither the page nor `grow-up pin` writes a photo down as both, so only an
+    # edit by hand can. Settled here, once: `encode` leaves out what is rejected
+    # without asking about pins, and `select` must not promise it the bucket.
+    pinned = dict.fromkeys(str(x) for x in data.get("pinned", []))
+    return Choices(rejected, tuple(p for p in pinned if p not in rejected))
+
+
+def save_choices(path: Path, choices: Choices) -> None:
+    """Write rejects.json, whole or not at all: nothing can regenerate it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(path.name + ".part")
+    partial.write_text(json.dumps({"rejected": sorted(choices.rejected),
+                                   "pinned": list(choices.pinned)}, indent=2),
+                       encoding="utf-8")
+    partial.replace(path)
+
+
+def load_manual_rejects(path: Path) -> set[str]:
+    """Only the rejections in rejects.json."""
+    return set(load_choices(path).rejected)

@@ -42,6 +42,7 @@ class Library:
         self.conn = db.connect(tmp_path / "t.sqlite")
         self.n = 0
         self.manual: set[str] = set()
+        self.pinned: list[str] = []
         self.limits = dict(LIMITS)
 
     def index(self, name="IMG.jpg", when="2024-05-15T10:00:00.000Z") -> str:
@@ -77,13 +78,16 @@ class Library:
         return asset
 
     def settings(self, **changed) -> find.Settings:
-        return find.Settings(**{"limits": self.limits, "manual": self.manual,
+        return find.Settings(**{"limits": self.limits, "choices": self.choices(),
                                 "cadence": "week", "per_bucket": 1, "alternates": 4,
                                 **changed})
 
+    def choices(self) -> review.Choices:
+        return review.Choices(frozenset(self.manual), tuple(self.pinned))
+
     def select(self, cadence="week", per_bucket=1, alternates=4):
         select.apply_filters(self.conn, self.limits, WEIGHTS, self.manual)
-        select.select_frames(self.conn, cadence, per_bucket, alternates)
+        select.select_frames(self.conn, cadence, per_bucket, alternates, self.pinned)
 
     def align(self):
         """The rows `align` leaves, without the warping."""
@@ -106,7 +110,7 @@ def library(tmp_path):
 
 def on_the_sheet(library) -> set[str]:
     page = library.root / "out" / "contact-sheet.html"
-    review.write_contact_sheet(library.conn, page, library.manual)
+    review.write_contact_sheet(library.conn, page, library.manual, library.pinned)
     text = page.read_text()
     buckets = json.loads(text.split('id="buckets">')[1].split("</script>")[0])
     by_hand = re.findall(r'class="rejected" data-id="([^"]+)"', text)
@@ -116,7 +120,7 @@ def on_the_sheet(library) -> set[str]:
 def on_the_rejects_page(library) -> set[str]:
     page = library.root / "out" / "rejects.html"
     review.write_rejects_gallery(library.conn, page, limits=library.limits,
-                                 manual=library.manual)
+                                 manual=library.manual, pinned=library.pinned)
     shown = page.read_text().split('id="reject-groups">')[1].split("<script>")[0]
     return set(re.findall(r'<figure data-id="([^"]+)"', shown))
 
@@ -263,7 +267,8 @@ class TestItKnowsWhenThePagesAreOutOfDate:
     def test_rejected_by_hand_since(self, library):
         asset = library.photo()
         library.select()
-        assert "now manual" in library.ask(asset, manual={asset})
+        assert "now manual" in library.ask(
+            asset, choices=review.Choices(frozenset({asset})))
 
     def test_selected_with_another_cadence(self, library):
         lost = [library.photo(sharpness=90 - n) for n in range(8)][-1]

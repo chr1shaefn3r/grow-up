@@ -336,8 +336,16 @@ class TestTheSeedSurvivesIntoTheDownload:
 needs_node = pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
 
 
+def as_written(buckets: list[dict]) -> list[dict]:
+    """A listing with what `write_contact_sheet` always adds: each candidate's rank
+    by score alone, which without pins is simply its place in the list."""
+    return [{**b, "candidates": [{"unpinned": n, **c}
+                                 for n, c in enumerate(b["candidates"])]} for b in buckets]
+
+
 def run_page(tmp_path, buckets: list[dict], rejected: list[str], epilogue: str,
-             figures: list[str] = (), overlays: bool = False, screens: int = 0):
+             figures: list[str] = (), overlays: bool = False, screens: int = 0,
+             pinned: list[str] = ()):
     """The shipped contact-sheet JS under node, and the value of `epilogue` after it.
 
     The document is just big enough to load it: the seed, the bucket listing,
@@ -354,7 +362,8 @@ def run_page(tmp_path, buckets: list[dict], rejected: list[str], epilogue: str,
         "}\n"
         "const ELEMENTS = {\n"
         f"  'rejected-seed': {{textContent: {json.dumps(json.dumps(rejected))}}},\n"
-        f"  'buckets': {{textContent: {json.dumps(json.dumps(buckets))}}},\n"
+        f"  'pinned-seed': {{textContent: {json.dumps(json.dumps(list(pinned)))}}},\n"
+        f"  'buckets': {{textContent: {json.dumps(json.dumps(as_written(buckets)))}}},\n"
         "  'more-note': {textContent: '', hidden: true},\n"
         + ("  'viewer': overlay(), 'compare': overlay(),\n" if overlays else "")
         + "};\n"
@@ -628,7 +637,7 @@ class TestChoosingARunnerUpMeansWhatSelectMeans:
         script.write_text(
             "const ELEMENTS = {\n"
             f"  'rejected-seed': {{textContent: {json.dumps(json.dumps(seed or []))}}},\n"
-            f"  'buckets': {{textContent: {json.dumps(json.dumps(buckets))}}},\n"
+            f"  'buckets': {{textContent: {json.dumps(json.dumps(as_written(buckets)))}}},\n"
             "};\n"
             "globalThis.window = {addEventListener() {}};\n"
             "globalThis.document = {\n"

@@ -532,7 +532,7 @@ class TestHowManyRunnerUpsArePrepared:
 
         seen = {}
         monkeypatch.setattr(cli.select, "select_frames",
-                            lambda conn, cadence, per_bucket, alternates: (
+                            lambda conn, cadence, per_bucket, alternates, pinned: (
                                 seen.update(alternates=alternates), 0)[1])
         monkeypatch.setattr(cli.select, "apply_filters", lambda *a, **k: (0, 0))
         monkeypatch.setattr(cli.pipeline, "report_rejects", lambda *a, **k: None)
